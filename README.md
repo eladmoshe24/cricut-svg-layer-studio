@@ -4,13 +4,10 @@ A local Python web application built with **Streamlit** that converts raster ima
 
 ## Features
 
-- **Perceptual Color Cleanup (`core/preprocess.py`)**
-  - Preserves existing alpha transparency (`cv2.IMREAD_UNCHANGED`) and prevents edge-bleed halos.
-  - Optional 2× bicubic upscaling for images under 1200 px on the longest side.
-  - Calibrated edge-preserving `cv2.bilateralFilter` denoising that flattens JPEG artifacts while keeping thin outlines and facial details crisp.
-  - Optional **Auto-remove solid background** based on dominant corner color (with border-connected flood fill for dark backgrounds so interior black outlines are never erased).
-  - **True-Hue CIELAB K-Means** (`2–24` flat colors) run exclusively on opaque pixels with low-chroma highlight protection and median cluster colors so vivid hues stay faithful, followed by outline-preserving speckle cleanup and seamless small-island absorption (eliminating pixelated camo noise and Confetti Killer pinholes before tracing).
-- **Zero-Conflict Cricut Tracing (`core/vectorize.py`)**
+- **Dual Tracing Engines (`core/preprocess.py`, `core/cricut_optimizer.py`)**
+  - **High-Fidelity Trace (Best Detail — Default)**: preserves alpha transparency, upscales small images 2×, applies gentle edge cleanup, lets `vtracer` trace local color edges first (preserving subtle stripes like TNT sticks, Creeper tiles, and blush highlights), and groups the traced vector layers cleanly down to `2–32` Cricut layers via **Hue-Balanced CIELAB clustering** (adjusting color count updates instantaneously!).
+  - **Flat Vinyl Quantize (Simple Blocks)**: flattens opaque pixels into solid color blocks first using Hue-Balanced CIELAB K-Means + pinhole-free island absorption—ideal for noisy photos or simple 2–8 color decals.
+- **Zero-Conflict Cricut Layering (`core/vectorize.py`)**
   - **Stacked (Vinyl Layering)**: automatically generates a single solid dark base silhouette underneath seamless non-overlapping color layers so thin outlines, eyes, and lettering shine through cleanly with zero tedious weeding and zero Z-order conflicts when merged.
   - **Cutout (No Overlap)**: slices all colors like a puzzle with zero vinyl overlap (ideal for glitter HTV or infusible ink).
 - **Cricut Post-Processing (`core/cricut_optimizer.py`)**
@@ -19,15 +16,16 @@ A local Python web application built with **Streamlit** that converts raster ima
   - **Layer Grouping & Compound Path Merging**: groups surviving paths into `<g id="Group_#HEX">` and optionally merges each color into a single compound `<path id="Layer_#HEX" stroke="none">` so Cricut cuts each color together without manual **Attach**.
 - **Interactive Studio UI (`app.py`)**
   - Live metrics bar (Total Layers, Total Paths, Confetti Paths Removed, Output Dimensions).
-  - **Overview** tab comparing Original, Preprocessed Flat Colors, and Final SVG Preview side-by-side.
+  - **Overview** tab comparing Original, Cleaned/Preprocessed Input, and Final SVG Preview side-by-side.
   - **Layer Inspector** grid with color swatches, base-layer indicator, path counts, isolated layer previews, and instant include/exclude checkboxes backed by `st.cache_data`.
 
 ## Recommended Settings for Detailed Cartoons / Illustrations
 
-- **Number of Vinyl Colors**: `16–20` for rich multi-character art (use `4–6` for simple logos)
+- **Tracing Engine**: `High-Fidelity Trace (Best Detail)`
+- **Number of Vinyl Colors**: `20–28` for rich multi-character art with subtle stripes (use `4–8` for simple logos)
 - **Layering Mode**: `Stacked (Vinyl Layering)`
-- **Confetti Filter**: `0.5–0.8 mm` (keeps eyes, pupils, and fine details intact while removing dust specks)
-- **Smoothing Strength**: `2–3` (flattens noisy gradients smoothly while preserving sharp lines and corners)
+- **Confetti Filter**: `0.5–0.6 mm`
+- **Smoothing Strength**: `0–1` (preserves fine stripes & pixel tiles)
 
 ## Project Structure
 

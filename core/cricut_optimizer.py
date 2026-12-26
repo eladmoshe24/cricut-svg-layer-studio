@@ -692,6 +692,149 @@ def build_cricut_svg(
     )
 
 
+def cluster_parsed_layers(
+    parsed: ParsedSVGData,
+    max_colors: int,
+) -> ParsedSVGData:
+    """Group traced SVG layers down to ``max_colors`` crisp Cricut vinyl layers.
+
+    Uses Hue-Balanced perceptual CIELAB clustering on the traced path colors so
+    local fine details (such as TNT red stripes, Creeper tiles, pink blush, or
+    turquoise pickaxes) stay distinct instead of being starved by large regions.
+    If a solid dark base silhouette layer is present, it is preserved as Layer 0
+    and redundant near-black top paths are merged into it.
+    """
+    import cv2
+    import numpy as np
+    from core.preprocess import _bgr_to_hex, _lab_to_perceptual_features
+
+    base_layers = [lyr for lyr in parsed.layers if lyr.is_base_layer]
+    non_base = [lyr for lyr in parsed.layers if not lyr.is_base_layer]
+
+    # When a dark solid base silhouette is active, drop redundant near-black top
+    # paths so outlines/pupils shine cleanly through from the base silhouette.
+    if base_layers:
+        br, bg, bb = _hex_to_rgb(base_layers[0].hex_color)
+        base_lum = 0.299 * br + 0.587 * bg + 0.114 * bb
+        if base_lum < 55.0:
+            non_base = [
+                lyr
+                for lyr in non_base
+                if (
+                    0.299 * _hex_to_rgb(lyr.hex_color)[0]
+                    + 0.587 * _hex_to_rgb(lyr.hex_color)[1]
+                    + 0.114 * _hex_to_rgb(lyr.hex_color)[2]
+                )
+                >= 38.0
+            ]
+
+    k_rem = max(1, int(max_colors) - len(base_layers))
+    if len(non_base) <= k_rem:
+        return ParsedSVGData(
+            viewbox=parsed.viewbox,
+            width_mm=parsed.width_mm,
+            height_mm=parsed.height_mm,
+            mm_per_svg_unit=parsed.mm_per_svg_unit,
+            layers=tuple(base_layers + non_base),
+            confetti_removed=parsed.confetti_removed,
+            malformed_skipped=parsed.malformed_skipped,
+        )
+
+    bgr_list: list[list[int]] = []
+    areas: list[float] = []
+    for lyr in non_base:
+        r, g, b = _hex_to_rgb(lyr.hex_color)
+        bgr_list.append([b, g, r])
+        areas.append(sum(max(0.05, p.width_mm * p.height_mm) for p in lyr.paths))
+
+    bgr_arr = np.array(bgr_list, dtype=np.uint8)
+    lab_arr = cv2.cvtColor(bgr_arr.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3)
+    feat = _lab_to_perceptual_features(lab_arr)
+    area_arr = np.array(areas, dtype=np.float64)
+
+    # Sub-linear area weighting (area**0.35) lets small distinct details
+    # (TNT stripes, yellow spark, red tongue, turquoise pickaxe) compete fairly
+    # against large backgrounds without letting anti-aliased grey edges steal slots.
+    weights = np.power(area_arr, 0.35)
+    reps = np.maximum(1, np.rint(weights / max(weights.sum(), 1e-9) * 18_000).astype(np.int32))
+    train = np.repeat(feat, reps, axis=0).astype(np.float32)
+
+    cv2.setRNGSeed(42)
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2)
+    _, _, centers = cv2.kmeans(
+        train,
+        k_rem,
+        None,
+        criteria,
+        attempts=12,
+        flags=cv2.KMEANS_PP_CENTERS,
+    )
+
+    dists = (
+        np.sum(feat * feat, axis=1, keepdims=True)
+        - 2.0 * (feat @ centers.T)
+        + np.sum(centers * centers, axis=1)[None, :]
+    )
+    assign = np.argmin(dists, axis=1)
+
+    merged_groups: dict[int, list[Tuple[ParsedLayer, float]]] = {}
+    for idx, cid in enumerate(assign):
+        merged_groups.setdefault(int(cid), []).append((non_base[idx], float(area_arr[idx])))
+
+    sorted_groups = sorted(
+        merged_groups.values(),
+        key=lambda grp: -sum(a for _, a in grp),
+    )
+
+    new_layers: list[ParsedLayer] = list(base_layers)
+    hex_to_idx: dict[str, int] = {lyr.hex_color: i for i, lyr in enumerate(new_layers)}
+
+    for grp in sorted_groups:
+        g_bgrs = np.array(
+            [
+                [
+                    _hex_to_rgb(lyr.hex_color)[2],
+                    _hex_to_rgb(lyr.hex_color)[1],
+                    _hex_to_rgb(lyr.hex_color)[0],
+                ]
+                for lyr, _ in grp
+            ],
+            dtype=np.float64,
+        )
+        g_areas = np.array([a for _, a in grp], dtype=np.float64)
+        rep_bgr = np.sum(g_bgrs * g_areas[:, None], axis=0) / max(g_areas.sum(), 1e-9)
+        rep_hex = _bgr_to_hex(rep_bgr)
+        group_paths = tuple(p for lyr, _ in grp for p in lyr.paths)
+
+        if rep_hex in hex_to_idx:
+            existing_idx = hex_to_idx[rep_hex]
+            existing = new_layers[existing_idx]
+            new_layers[existing_idx] = ParsedLayer(
+                hex_color=rep_hex,
+                paths=existing.paths + group_paths,
+                is_base_layer=existing.is_base_layer,
+            )
+        else:
+            hex_to_idx[rep_hex] = len(new_layers)
+            new_layers.append(
+                ParsedLayer(
+                    hex_color=rep_hex,
+                    paths=group_paths,
+                    is_base_layer=False,
+                )
+            )
+
+    return ParsedSVGData(
+        viewbox=parsed.viewbox,
+        width_mm=parsed.width_mm,
+        height_mm=parsed.height_mm,
+        mm_per_svg_unit=parsed.mm_per_svg_unit,
+        layers=tuple(new_layers),
+        confetti_removed=parsed.confetti_removed,
+        malformed_skipped=parsed.malformed_skipped,
+    )
+
+
 def optimize_svg_for_cricut(
     raw_svg: str,
     target_width_cm: float = 10.0,
@@ -702,6 +845,7 @@ def optimize_svg_for_cricut(
     base_silhouette_svg: Optional[str] = None,
     base_hex_color: Optional[str] = None,
     fit_viewbox_to_artwork: bool = True,
+    max_colors: Optional[int] = None,
 ) -> OptimizedSVGResult:
     """Run full Cricut SVG optimization from raw traced SVG string(s)."""
     parsed = extract_and_filter_paths(
@@ -713,6 +857,8 @@ def optimize_svg_for_cricut(
         base_hex_color=base_hex_color,
         fit_viewbox_to_artwork=fit_viewbox_to_artwork,
     )
+    if max_colors is not None and max_colors > 0:
+        parsed = cluster_parsed_layers(parsed, max_colors=max_colors)
     return build_cricut_svg(
         parsed=parsed,
         excluded_colors=excluded_colors,

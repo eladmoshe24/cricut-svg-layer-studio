@@ -19,9 +19,15 @@ from core.cricut_optimizer import (
     OptimizedSVGResult,
     ParsedSVGData,
     build_cricut_svg,
+    cluster_parsed_layers,
     extract_and_filter_paths,
 )
-from core.preprocess import PreprocessResult, load_image_bgra, preprocess_image
+from core.preprocess import (
+    PreprocessResult,
+    load_image_bgra,
+    preprocess_for_direct_trace,
+    preprocess_image,
+)
 from core.vectorize import VectorizeSettings, vectorize_for_cricut
 
 # ---------------------------------------------------------------------------
@@ -69,11 +75,6 @@ CUSTOM_CSS = """
         width: auto;
         height: auto;
         object-fit: contain;
-        display: block;
-    }
-    .preview-frame svg {
-        width: 100%;
-        height: 332px;
         display: block;
     }
     .layer-preview-frame {
@@ -158,7 +159,7 @@ def _cached_decode_original_png(image_bytes: bytes) -> Tuple[bytes, Tuple[int, i
 
 
 @st.cache_data(show_spinner=False)
-def _cached_preprocess(
+def _cached_preprocess_flat(
     image_bytes: bytes,
     num_colors: int,
     smoothing_strength: int,
@@ -181,6 +182,23 @@ def _cached_preprocess(
 
 
 @st.cache_data(show_spinner=False)
+def _cached_preprocess_direct(
+    image_bytes: bytes,
+    smoothing_strength: int,
+    auto_remove_bg: bool,
+    bg_tolerance: int,
+    enable_upscale: bool,
+) -> PreprocessResult:
+    return preprocess_for_direct_trace(
+        source=image_bytes,
+        smoothing_strength=smoothing_strength,
+        auto_remove_bg=auto_remove_bg,
+        bg_tolerance=bg_tolerance,
+        enable_upscale=enable_upscale,
+    )
+
+
+@st.cache_data(show_spinner=False)
 def _cached_vectorize(
     png_bytes: bytes,
     silhouette_png_bytes: bytes,
@@ -190,6 +208,8 @@ def _cached_vectorize(
     path_precision: int,
     length_threshold: float,
     splice_threshold: int,
+    color_precision: int,
+    layer_difference: int,
 ) -> Tuple[str, Optional[str]]:
     settings = VectorizeSettings(
         hierarchical="stacked" if use_solid_base else "cutout",
@@ -198,6 +218,8 @@ def _cached_vectorize(
         path_precision=path_precision,
         length_threshold=length_threshold,
         splice_threshold=splice_threshold,
+        color_precision=color_precision,
+        layer_difference=layer_difference,
     )
     return vectorize_for_cricut(
         png_bytes=png_bytes,
@@ -214,7 +236,7 @@ def _cached_extract_and_filter(
     base_hex_color: Optional[str],
     target_width_cm: float,
     min_detail_mm: float,
-    palette_hex_colors: Tuple[str, ...],
+    palette_hex_colors: Optional[Tuple[str, ...]],
 ) -> ParsedSVGData:
     return extract_and_filter_paths(
         raw_svg=raw_svg,
@@ -225,6 +247,11 @@ def _cached_extract_and_filter(
         base_hex_color=base_hex_color,
         fit_viewbox_to_artwork=True,
     )
+
+
+@st.cache_data(show_spinner=False)
+def _cached_cluster_layers(parsed: ParsedSVGData, max_colors: int) -> ParsedSVGData:
+    return cluster_parsed_layers(parsed, max_colors=max_colors)
 
 
 @st.cache_data(show_spinner=False)
@@ -317,15 +344,31 @@ with st.sidebar:
     st.divider()
     st.subheader("Color & Layering")
 
+    tracing_engine_label = st.radio(
+        "Tracing Engine",
+        options=[
+            "High-Fidelity Trace (Best Detail)",
+            "Flat Vinyl Quantize (Simple Blocks)",
+        ],
+        index=0,
+        help=(
+            "High-Fidelity traces local edges first (preserving subtle stripes, pixel "
+            "tiles, and fine shading) then groups layers to your color count instantaneously. "
+            "Flat Vinyl Quantize flattens pixels into solid K-Means blocks first (best for "
+            "noisy photos or ultra-simple 2–8 color decals)."
+        ),
+    )
+    is_hifi_mode = tracing_engine_label.startswith("High-Fidelity")
+
     num_colors = st.slider(
         "Number of Vinyl Colors",
         min_value=2,
-        max_value=24,
-        value=8,
+        max_value=32,
+        value=12,
         step=1,
         help=(
-            "Use 4–6 for simple logos, or 14–20 for detailed multi-color cartoon "
-            "illustrations. Uses true-hue CIELAB clustering to keep bright hues faithful."
+            "Use 4–8 for simple decals, or 16–28 for detailed multi-color cartoon "
+            "illustrations. In High-Fidelity mode, adjusting this slider updates instantly."
         ),
     )
 
@@ -358,11 +401,11 @@ with st.sidebar:
         "Confetti Filter: Min Cut Detail (mm)",
         min_value=0.0,
         max_value=5.0,
-        value=0.8,
+        value=0.6,
         step=0.1,
         help=(
             "Removes tiny un-weedable 'confetti' shapes whose width AND height are "
-            "both smaller than this threshold. Keep around 0.5–1.0 mm to preserve eyes & faces."
+            "both smaller than this threshold. Keep around 0.4–0.8 mm to preserve eyes & stripes."
         ),
     )
 
@@ -382,9 +425,9 @@ with st.sidebar:
         "Smoothing Strength",
         min_value=0,
         max_value=10,
-        value=2,
+        value=0,
         step=1,
-        help="Keep low (0–3) for crisp cartoons & illustrations; increase (5–8) for noisy photos.",
+        help="Keep 0 for sharp cartoons, pixel tiles & fine stripes (like TNT); raise (2–6) for noisy JPG photos.",
     )
 
     auto_remove_bg = st.toggle(
@@ -450,6 +493,17 @@ with st.sidebar:
             step=1,
             help="Minimum angle difference to splice adjacent splines.",
         )
+        if is_hifi_mode:
+            layer_difference = st.slider(
+                "Local Color Sensitivity (layer_difference)",
+                min_value=4,
+                max_value=48,
+                value=16,
+                step=2,
+                help="Lower values trace even subtler stripes and shading variations.",
+            )
+        else:
+            layer_difference = 1
 
 
 # ---------------------------------------------------------------------------
@@ -481,10 +535,10 @@ if image_bytes is None:
     )
     c1, c2, c3 = st.columns(3)
     with c1:
-        st.markdown("#### 1. Perceptual Color Cleanup")
+        st.markdown("#### 1. High-Fidelity or Flat Cleanup")
         st.caption(
-            "Preserves transparency, upscales small artwork 2×, keeps thin outlines intact, "
-            "and quantizes in CIELAB space so bright accents stay vivid."
+            "Preserves transparency, upscales small artwork 2×, and supports either "
+            "local-edge High-Fidelity Tracing (preserving fine stripes & tiles) or Flat K-Means blocks."
         )
     with c2:
         st.markdown("#### 2. Zero-Conflict Cricut Tracing")
@@ -493,30 +547,43 @@ if image_bytes is None:
             "(Stacked) or pure puzzle-fit layers (Cutout) — no buried details."
         )
     with c3:
-        st.markdown("#### 3. Exact Scale & Confetti Killer")
+        st.markdown("#### 3. Hue-Balanced Layers & Exact Scale")
         st.caption(
-            "Fits the SVG tightly to your exact physical cm width, removes tiny un-weedable "
-            "specks in mm, and merges each color into a ready-to-cut compound layer."
+            "Groups colors in hue-balanced CIELAB space so bright accents stay vivid, fits exact "
+            "physical cm width, removes un-weedable confetti, and merges compound cut paths."
         )
     st.stop()
 
 # ---------------------------------------------------------------------------
-# Run Cached Pipeline (Preprocess -> Vectorize -> Parse & Confetti Filter)
+# Run Cached Pipeline
 # ---------------------------------------------------------------------------
 try:
     with st.spinner("Processing image and tracing Cricut layers..."):
         orig_png_bytes, orig_dims = _cached_decode_original_png(image_bytes)
 
-        pre_result = _cached_preprocess(
-            image_bytes=image_bytes,
-            num_colors=num_colors,
-            smoothing_strength=smoothing_strength,
-            auto_remove_bg=auto_remove_bg,
-            bg_tolerance=bg_tolerance,
-            enable_upscale=enable_upscale,
-            target_width_cm=float(target_width_cm),
-            min_detail_mm=float(min_detail_mm),
-        )
+        if is_hifi_mode:
+            pre_result = _cached_preprocess_direct(
+                image_bytes=image_bytes,
+                smoothing_strength=smoothing_strength,
+                auto_remove_bg=auto_remove_bg,
+                bg_tolerance=bg_tolerance,
+                enable_upscale=enable_upscale,
+            )
+            vt_color_precision = 6
+            vt_layer_diff = int(layer_difference)
+        else:
+            pre_result = _cached_preprocess_flat(
+                image_bytes=image_bytes,
+                num_colors=num_colors,
+                smoothing_strength=smoothing_strength,
+                auto_remove_bg=auto_remove_bg,
+                bg_tolerance=bg_tolerance,
+                enable_upscale=enable_upscale,
+                target_width_cm=float(target_width_cm),
+                min_detail_mm=float(min_detail_mm),
+            )
+            vt_color_precision = 8
+            vt_layer_diff = 1
 
         if not pre_result.hex_colors:
             st.warning(
@@ -536,6 +603,8 @@ try:
             path_precision=path_precision,
             length_threshold=length_threshold,
             splice_threshold=splice_threshold,
+            color_precision=vt_color_precision,
+            layer_difference=vt_layer_diff,
         )
 
         parsed_svg = _cached_extract_and_filter(
@@ -544,21 +613,24 @@ try:
             base_hex_color=pre_result.recommended_base_hex if use_solid_base else None,
             target_width_cm=float(target_width_cm),
             min_detail_mm=float(min_detail_mm),
-            palette_hex_colors=tuple(pre_result.hex_colors),
+            palette_hex_colors=None if is_hifi_mode else tuple(pre_result.hex_colors),
         )
+
+        if is_hifi_mode:
+            parsed_svg = _cached_cluster_layers(parsed_svg, max_colors=num_colors)
 except Exception as exc:
     st.error(f"Could not process this image: {exc}")
     st.stop()
 
 # ---------------------------------------------------------------------------
-# Layer Inclusion State (Instant Updates Without Re-Running K-Means / vtracer)
+# Layer Inclusion State (Instant Updates Without Re-Running Tracing)
 # ---------------------------------------------------------------------------
 pipeline_sig = hashlib.sha1(
     (
         hashlib.sha1(image_bytes).hexdigest()
-        + f"|{num_colors}|{smoothing_strength}|{auto_remove_bg}|{bg_tolerance}|"
+        + f"|{is_hifi_mode}|{num_colors}|{smoothing_strength}|{auto_remove_bg}|{bg_tolerance}|"
         + f"{enable_upscale}|{use_solid_base}|{filter_speckle}|{corner_threshold}|"
-        + f"{path_precision}|{length_threshold}|{splice_threshold}|"
+        + f"{path_precision}|{length_threshold}|{splice_threshold}|{vt_layer_diff}|"
         + f"{target_width_cm:.2f}|{min_detail_mm:.2f}"
     ).encode("utf-8")
 ).hexdigest()[:12]
@@ -635,6 +707,7 @@ with info_col:
     notes: list[str] = [
         f"Input: {orig_dims[0]}×{orig_dims[1]}px",
         f"Traced at: {pre_result.processed_size[0]}×{pre_result.processed_size[1]}px",
+        "High-Fidelity Trace" if is_hifi_mode else "Flat Vinyl Quantize",
     ]
     if pre_result.was_upscaled:
         notes.append("2× bicubic upscaled")
@@ -668,17 +741,21 @@ with tab_overview:
         st.caption(f"{orig_dims[0]} × {orig_dims[1]} px")
 
     with col_pre:
-        st.markdown("#### Preprocessed Flat Colors")
-        st.html(_png_preview_html(pre_result.png_bytes, "Preprocessed flat-color image"))
+        middle_title = (
+            "Cleaned Trace Input" if is_hifi_mode else "Preprocessed Flat Colors"
+        )
+        st.markdown(f"#### {middle_title}")
+        st.html(_png_preview_html(pre_result.png_bytes, middle_title))
+        palette_display = [lyr.hex_color for lyr in parsed_svg.layers]
         swatches_html = " ".join(
             f'<span title="{hx}" style="display:inline-block;width:16px;height:16px;'
             f'border-radius:4px;background:{hx};border:1px solid rgba(0,0,0,0.25);'
             f'vertical-align:middle;margin-right:3px;"></span>'
-            for hx in pre_result.hex_colors
+            for hx in palette_display
         )
         st.html(
             f'<div style="font-size:0.85rem;color:#6b7280;margin-top:4px;">'
-            f"{len(pre_result.hex_colors)} palette colors: {swatches_html}</div>"
+            f"{len(palette_display)} SVG colors: {swatches_html}</div>"
         )
 
     with col_svg:
@@ -700,8 +777,8 @@ with tab_inspector:
         hdr_left, hdr_btn1, hdr_btn2 = st.columns([4, 1, 1], vertical_alignment="center")
         with hdr_left:
             st.caption(
-                "Toggle checkboxes to exclude unwanted colors (e.g., background or shadow layers) "
-                "from your Cricut SVG export without re-running color quantization or tracing."
+                "Toggle checkboxes to exclude unwanted colors (e.g., background, outer sticker "
+                "halo, or shadow layers) from your Cricut SVG export without re-running tracing."
             )
         with hdr_btn1:
             if st.button("Select All", use_container_width=True):

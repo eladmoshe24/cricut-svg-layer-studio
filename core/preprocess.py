@@ -285,7 +285,9 @@ def _quantize_opaque_pixels(
     lab_op = lab_full[opaque_mask]
     opaque_feat = _lab_to_perceptual_features(lab_op)
 
-    # Build a 24x24x24 Lab histogram and weight bins by sqrt(count).
+    # Build a 24x24x24 Lab histogram with Hue-Sector balanced weighting so one
+    # dominant hue (e.g. giant green Creeper) cannot monopolize half the palette
+    # while starving smaller vivid accents (e.g. red TNT stripes, turquoise pickaxe).
     bins = 24
     b0 = np.clip((lab_op[:, 0].astype(np.int32) * bins) // 256, 0, bins - 1)
     b1 = np.clip((lab_op[:, 1].astype(np.int32) * bins) // 256, 0, bins - 1)
@@ -294,18 +296,44 @@ def _quantize_opaque_pixels(
 
     uniq_bins, inv, counts = np.unique(bin_ids, return_inverse=True, return_counts=True)
     bin_feats = np.zeros((len(uniq_bins), 3), dtype=np.float32)
+    bin_lab = np.zeros((len(uniq_bins), 3), dtype=np.float32)
     for ch in range(3):
         bin_feats[:, ch] = np.bincount(inv, weights=opaque_feat[:, ch]) / counts
+        bin_lab[:, ch] = np.bincount(inv, weights=lab_op[:, ch].astype(np.float32)) / counts
 
     # Filter out ultra-tiny anti-aliasing fringe bins when enough bins remain.
-    min_bin_px = max(1, int(opaque_feat.shape[0] * 0.00012))
+    min_bin_px = max(1, int(opaque_feat.shape[0] * 0.00010))
     keep = counts >= min_bin_px
     if int(np.sum(keep)) >= k_requested:
         train_bins = bin_feats[keep]
-        train_weights = np.sqrt(counts[keep].astype(np.float64))
+        train_lab = bin_lab[keep]
+        train_counts = counts[keep].astype(np.float64)
     else:
         train_bins = bin_feats
-        train_weights = np.sqrt(counts.astype(np.float64))
+        train_lab = bin_lab
+        train_counts = counts.astype(np.float64)
+
+    a_c = train_lab[:, 1] - 128.0
+    b_c = train_lab[:, 2] - 128.0
+    bin_chroma = np.sqrt(a_c * a_c + b_c * b_c)
+    angles = (np.degrees(np.arctan2(b_c, a_c)) + 360.0) % 360.0
+    sectors = np.where(
+        (bin_chroma >= 10.0) & (train_lab[:, 0] >= 30.0),
+        (angles // 30.0).astype(np.int32),
+        12,
+    )
+
+    base_weights = np.sqrt(train_counts)
+    train_weights = base_weights.copy()
+    for sec in range(13):
+        sec_mask = sectors == sec
+        if not np.any(sec_mask):
+            continue
+        sec_sum = float(base_weights[sec_mask].sum())
+        if sec_sum <= 0.0:
+            continue
+        power = 0.65 if sec == 12 else 0.45
+        train_weights[sec_mask] = base_weights[sec_mask] * ((sec_sum ** power) / sec_sum)
 
     effective_k = min(k_requested, train_bins.shape[0])
     reps = np.maximum(
@@ -591,12 +619,13 @@ def preprocess_image(
             if strength > 0
             else 0
         )
+        camo_lab = 24.0 if strength == 1 else min(52.0, 26.0 + strength * 6.0)
         label_map = _absorb_small_islands_seamlessly(
             label_map,
             centers_bgr,
             min_dim_px=min_dim_px,
             camo_max_area_px=camo_area,
-            camo_max_lab_dist=52.0,
+            camo_max_lab_dist=camo_lab,
         )
 
     # Reconstruct clean flat-color RGBA output and solid silhouette mask PNG.
@@ -628,6 +657,111 @@ def preprocess_image(
     ok_sil, encoded_sil = cv2.imencode(".png", sil_bgra)
     if not ok_color or not ok_sil:
         raise RuntimeError("Failed to encode preprocessed RGBA image as PNG.")
+
+    rgba_image = cv2.cvtColor(out_bgra, cv2.COLOR_BGRA2RGBA)
+    return PreprocessResult(
+        rgba_image=rgba_image,
+        png_bytes=encoded_color.tobytes(),
+        silhouette_png_bytes=encoded_sil.tobytes(),
+        hex_colors=hex_colors,
+        recommended_base_hex=recommended_base_hex,
+        original_size=(orig_w, orig_h),
+        processed_size=(proc_w, proc_h),
+        was_upscaled=was_upscaled,
+        was_downscaled=was_downscaled,
+        bg_removed_hex=bg_removed_hex,
+    )
+
+
+def preprocess_for_direct_trace(
+    source: Union[bytes, str, Path],
+    smoothing_strength: int = 1,
+    auto_remove_bg: bool = False,
+    bg_tolerance: int = 32,
+    enable_upscale: bool = True,
+    upscale_threshold_px: int = 1200,
+    max_dimension_px: int = 2400,
+) -> PreprocessResult:
+    """Prepare a clean RGBA PNG and solid silhouette without global K-Means.
+
+    Used by High-Fidelity Trace mode so ``vtracer`` segments subtle local color
+    details (e.g., TNT stripes, Creeper pixel tiles, blush cheeks) first, before
+    post-trace hue-balanced clustering reduces the SVG to the target color count.
+    """
+    bgra = load_image_bgra(source)
+    orig_h, orig_w = bgra.shape[:2]
+
+    was_downscaled = False
+    was_upscaled = False
+
+    longest_side = max(orig_h, orig_w)
+    if longest_side > max_dimension_px:
+        scale = max_dimension_px / float(longest_side)
+        new_w = max(1, int(round(orig_w * scale)))
+        new_h = max(1, int(round(orig_h * scale)))
+        bgra = cv2.resize(bgra, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        was_downscaled = True
+
+    bgr = bgra[:, :, :3]
+    alpha = bgra[:, :, 3]
+    opaque_mask = alpha >= 128
+
+    h, w = bgr.shape[:2]
+    if enable_upscale and max(h, w) < upscale_threshold_px:
+        bgr_padded = _pad_transparent_edges(bgr, opaque_mask, radius=4)
+        new_w, new_h = w * 2, h * 2
+        bgr = cv2.resize(bgr_padded, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+        alpha = cv2.resize(alpha, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+        opaque_mask = alpha >= 128
+        was_upscaled = True
+
+    strength = int(np.clip(smoothing_strength, 0, 10))
+    if strength > 0:
+        bgr = _pad_transparent_edges(bgr, opaque_mask, radius=4)
+        if strength == 1:
+            # Gentle 1-pass cleanup that keeps subtle stripes intact.
+            bgr = cv2.bilateralFilter(bgr, 5, 18.0, 12.0)
+        else:
+            res_scale = max(bgr.shape[:2]) / 1000.0
+            diameter = max(5, int(round((5 + min(strength, 4)) * res_scale)) | 1)
+            diameter = min(diameter, 13)
+            sigma_color = float(16 + strength * 6)
+            sigma_space = float((10 + strength * 3) * res_scale)
+            passes = 2 if strength >= 3 else 1
+            for _ in range(passes):
+                bgr = cv2.bilateralFilter(bgr, diameter, sigma_color, sigma_space)
+
+    bg_removed_hex: Optional[str] = None
+    if auto_remove_bg:
+        opaque_mask, bg_removed_hex = _detect_and_remove_solid_background(
+            bgr, opaque_mask, tolerance=int(bg_tolerance)
+        )
+
+    proc_h, proc_w = bgr.shape[:2]
+    out_bgra = np.zeros((proc_h, proc_w, 4), dtype=np.uint8)
+    out_bgra[opaque_mask, :3] = bgr[opaque_mask]
+    out_bgra[opaque_mask, 3] = 255
+
+    sil_bgra = np.full((proc_h, proc_w, 4), 255, dtype=np.uint8)
+    sil_bgra[opaque_mask] = (0, 0, 0, 255)
+
+    # Detect dark outline color for the solid base silhouette layer.
+    recommended_base_hex: Optional[str] = None
+    hex_colors: list[str] = []
+    if np.any(opaque_mask):
+        op_bgr = bgr[opaque_mask]
+        lums = 0.114 * op_bgr[:, 0] + 0.587 * op_bgr[:, 1] + 0.299 * op_bgr[:, 2]
+        very_dark = op_bgr[lums < 48.0]
+        if very_dark.shape[0] >= max(50, int(op_bgr.shape[0] * 0.005)):
+            recommended_base_hex = _bgr_to_hex(np.median(very_dark, axis=0))
+            hex_colors = [recommended_base_hex]
+        else:
+            hex_colors = [_bgr_to_hex(np.median(op_bgr, axis=0))]
+
+    ok_color, encoded_color = cv2.imencode(".png", out_bgra)
+    ok_sil, encoded_sil = cv2.imencode(".png", sil_bgra)
+    if not ok_color or not ok_sil:
+        raise RuntimeError("Failed to encode direct-trace RGBA PNG.")
 
     rgba_image = cv2.cvtColor(out_bgra, cv2.COLOR_BGRA2RGBA)
     return PreprocessResult(
