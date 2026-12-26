@@ -95,9 +95,12 @@ CUSTOM_CSS = """
         overflow: hidden;
         margin-bottom: 0.5rem;
     }
-    .layer-preview-frame svg {
-        width: 100%;
-        height: 170px;
+    .layer-preview-frame img {
+        max-width: 100%;
+        max-height: 170px;
+        width: auto;
+        height: auto;
+        object-fit: contain;
         display: block;
     }
     .swatch-row {
@@ -281,7 +284,12 @@ def _png_preview_html(png_bytes: bytes, alt_text: str) -> str:
 
 
 def _svg_preview_html(svg_inline: str, frame_class: str = "preview-frame") -> str:
-    return f'<div class="{frame_class}">{svg_inline}</div>'
+    b64 = base64.b64encode(svg_inline.encode("utf-8")).decode("ascii")
+    return (
+        f'<div class="{frame_class}">'
+        f'<img src="data:image/svg+xml;base64,{b64}" alt="SVG preview" />'
+        f"</div>"
+    )
 
 
 # ---------------------------------------------------------------------------

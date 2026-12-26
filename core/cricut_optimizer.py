@@ -549,8 +549,8 @@ def _build_svg_root(
         "viewBox": _format_viewbox(viewbox),
     }
     if responsive:
-        attrib["width"] = "100%"
-        attrib["height"] = "100%"
+        attrib["width"] = f"{viewbox[2]:.2f}"
+        attrib["height"] = f"{viewbox[3]:.2f}"
         attrib["preserveAspectRatio"] = "xMidYMid meet"
     else:
         attrib["width"] = f"{width_mm:.2f}mm"

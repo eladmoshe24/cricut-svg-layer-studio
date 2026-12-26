@@ -213,17 +213,43 @@ def _detect_and_remove_solid_background(
     return updated_opaque, _bgr_to_hex(dominant_bgr)
 
 
+def _lab_to_perceptual_features(lab_pixels: np.ndarray) -> np.ndarray:
+    """Transform OpenCV uint8 Lab pixels into a hue-faithful perceptual space.
+
+    - Applies power-law chroma compression (``r**0.68``) so pale tinted
+      highlights (e.g., light peach skin, pale pink, light aqua) stay closer
+      to their parent hue than to pure achromatic white.
+    - Damps chroma in deep shadows (``L < 52``) so near-black shadows unify
+      into one clean black base instead of splitting into multiple dark clusters.
+    - Balances lightness (``0.72``) so neutral greys stay distinct from white.
+    """
+    l_chan = lab_pixels[:, 0].astype(np.float32)
+    a_chan = lab_pixels[:, 1].astype(np.float32) - 128.0
+    b_chan = lab_pixels[:, 2].astype(np.float32) - 128.0
+
+    chroma = np.sqrt(a_chan * a_chan + b_chan * b_chan)
+    safe_chroma = np.maximum(chroma, 1e-6)
+    dark_damp = np.clip((l_chan - 12.0) / 40.0, 0.0, 1.0)
+    chroma_eff = np.power(chroma, 0.68) * 7.8 * dark_damp
+
+    features = np.empty_like(lab_pixels, dtype=np.float32)
+    features[:, 0] = l_chan * 0.72
+    features[:, 1] = (a_chan / safe_chroma) * chroma_eff
+    features[:, 2] = (b_chan / safe_chroma) * chroma_eff
+    return features
+
+
 def _quantize_opaque_pixels(
     bgr: np.ndarray,
     opaque_mask: np.ndarray,
     num_colors: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Run perceptual CIELAB sqrt-histogram-weighted K-Means on opaque pixels.
+    """Run perceptual CIELAB histogram-weighted K-Means on opaque pixels.
 
-    Weighting a 24x24x24 Lab color histogram by ``sqrt(count)`` prevents huge
-    shaded regions from hogging multiple clusters while preserving smaller vivid
-    vinyl accents (e.g., pink, orange, red, cyan). Final cluster colors use the
-    per-cluster median BGR to stay crisp and vibrant instead of muddy averages.
+    Uses shadow-damped power-law chroma features and ``count**0.42`` weighting
+    over a 24x24x24 Lab histogram so pale highlights never snap to pure white,
+    large shaded areas do not starve vivid accents (pink, turquoise, orange,
+    olive), and final cluster colors stay crisp via per-cluster median BGR.
 
     Returns:
         label_map: HxW int32 array where transparent pixels are -1 and opaque
@@ -252,20 +278,16 @@ def _quantize_opaque_pixels(
         label_map[opaque_mask] = nearest
         return label_map, centers_bgr
 
-    # Convert opaque pixels to CIELAB with slight chroma emphasis so shadows of
-    # one hue merge before distinct hues collapse into each other.
-    lab_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    # Map opaque pixels into shadow-damped power-law chroma CIELAB space.
+    lab_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     lab_op = lab_full[opaque_mask]
-    opaque_feat = np.empty_like(lab_op)
-    opaque_feat[:, 0] = lab_op[:, 0] * 0.85
-    opaque_feat[:, 1] = (lab_op[:, 1] - 128.0) * 1.25
-    opaque_feat[:, 2] = (lab_op[:, 2] - 128.0) * 1.25
+    opaque_feat = _lab_to_perceptual_features(lab_op)
 
-    # Build a 24x24x24 Lab histogram and weight bins by sqrt(count).
+    # Build a 24x24x24 Lab histogram and weight bins by count**0.42.
     bins = 24
-    b0 = np.clip((lab_op[:, 0] / 256.0 * bins).astype(np.int32), 0, bins - 1)
-    b1 = np.clip((lab_op[:, 1] / 256.0 * bins).astype(np.int32), 0, bins - 1)
-    b2 = np.clip((lab_op[:, 2] / 256.0 * bins).astype(np.int32), 0, bins - 1)
+    b0 = np.clip((lab_op[:, 0].astype(np.int32) * bins) // 256, 0, bins - 1)
+    b1 = np.clip((lab_op[:, 1].astype(np.int32) * bins) // 256, 0, bins - 1)
+    b2 = np.clip((lab_op[:, 2].astype(np.int32) * bins) // 256, 0, bins - 1)
     bin_ids = b0 * (bins * bins) + b1 * bins + b2
 
     uniq_bins, inv, counts = np.unique(bin_ids, return_inverse=True, return_counts=True)
@@ -274,14 +296,14 @@ def _quantize_opaque_pixels(
         bin_feats[:, ch] = np.bincount(inv, weights=opaque_feat[:, ch]) / counts
 
     # Filter out ultra-tiny anti-aliasing fringe bins when enough bins remain.
-    min_bin_px = max(1, int(opaque_feat.shape[0] * 0.00015))
+    min_bin_px = max(1, int(opaque_feat.shape[0] * 0.00012))
     keep = counts >= min_bin_px
     if int(np.sum(keep)) >= k_requested:
         train_bins = bin_feats[keep]
-        train_weights = np.sqrt(counts[keep].astype(np.float64))
+        train_weights = np.power(counts[keep].astype(np.float64), 0.42)
     else:
         train_bins = bin_feats
-        train_weights = np.sqrt(counts.astype(np.float64))
+        train_weights = np.power(counts.astype(np.float64), 0.42)
 
     effective_k = min(k_requested, train_bins.shape[0])
     reps = np.maximum(
@@ -296,13 +318,13 @@ def _quantize_opaque_pixels(
         effective_k = min(k_requested, train_data.shape[0])
 
     cv2.setRNGSeed(42)
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.25)
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2)
     _, _, centers = cv2.kmeans(
         train_data,
         effective_k,
         None,
         criteria,
-        attempts=8,
+        attempts=10,
         flags=cv2.KMEANS_PP_CENTERS,
     )
 
