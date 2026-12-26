@@ -1,8 +1,9 @@
 """Cricut Design Space SVG post-processing and optimization.
 
-Handles real-world physical sizing (mm + accurate viewBox), physical-size
-confetti path removal via svgpathtools, color normalization, layer grouping,
-compound path merging, and isolated layer preview generation.
+Handles real-world physical sizing (mm + tight artwork viewBox), physical-size
+confetti path removal via svgpathtools, color normalization & palette snapping,
+solid base silhouette layering, layer grouping, compound path merging, and
+isolated layer preview generation.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ class PathItem:
     fill_hex: str
     width_mm: float
     height_mm: float
+    bbox: Tuple[float, float, float, float]  # (xmin, xmax, ymin, ymax)
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,7 @@ class ParsedLayer:
 
     hex_color: str
     paths: Tuple[PathItem, ...]
+    is_base_layer: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,7 @@ class LayerSummary:
     exported_path_count: int
     included: bool
     isolated_svg_inline: str
+    is_base_layer: bool = False
 
 
 @dataclass(frozen=True)
@@ -262,10 +266,9 @@ def _apply_affine_to_svg_path(
         return path.translated(complex(e, f))
 
     import numpy as np
-
-    tf_matrix = np.array([[a, c, e], [b, d, f], [0.0, 0.0, 1.0]], dtype=float)
     from svgpathtools import path as spt_path
 
+    tf_matrix = np.array([[a, c, e], [b, d, f], [0.0, 0.0, 1.0]], dtype=float)
     return spt_path.transform(path, tf_matrix)
 
 
@@ -282,6 +285,7 @@ def _collect_raw_paths(
     inherited_fill: Optional[str],
     inherited_mat: Tuple[float, float, float, float, float, float],
     out: list[Tuple[str, str, Tuple[float, float, float, float, float, float]]],
+    override_fill: Optional[str] = None,
 ) -> None:
     """Recursively collect (d, fill_hex, affine_matrix) for all <path> elements."""
     tag = etree.QName(elem).localname if isinstance(elem.tag, str) else ""
@@ -290,7 +294,7 @@ def _collect_raw_paths(
 
     local_mat = _parse_transform_matrix(elem.get("transform"))
     current_mat = _matmul_2d(inherited_mat, local_mat)
-    current_fill = _extract_fill_hex(elem, inherited_fill)
+    current_fill = override_fill or _extract_fill_hex(elem, inherited_fill)
 
     if tag == "path":
         d_raw = (elem.get("d") or "").strip()
@@ -299,7 +303,9 @@ def _collect_raw_paths(
         return
 
     for child in elem:
-        _collect_raw_paths(child, current_fill, current_mat, out)
+        _collect_raw_paths(
+            child, current_fill, current_mat, out, override_fill=override_fill
+        )
 
 
 def _hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
@@ -328,19 +334,88 @@ def _snap_to_palette(
     return best_hex
 
 
+def _parse_svg_path_records(
+    svg_str: str,
+    palette_rgb: Sequence[Tuple[str, Tuple[int, int, int]]],
+    override_fill: Optional[str] = None,
+    skip_fill: Optional[str] = None,
+) -> Tuple[
+    Optional[Tuple[float, float, float, float]],
+    list[Tuple[str, str, Tuple[float, float, float, float]]],
+    int,
+]:
+    """Parse an SVG string into validated (d, fill_hex, bbox) tuples."""
+    parser = etree.XMLParser(recover=True, remove_comments=True, huge_tree=True)
+    raw_bytes = svg_str.encode("utf-8") if isinstance(svg_str, str) else svg_str
+    root = etree.fromstring(raw_bytes, parser=parser)
+    if root is None:
+        raise ValueError("Unable to parse SVG XML.")
+
+    collected: list[Tuple[str, str, Tuple[float, float, float, float, float, float]]] = []
+    identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    _collect_raw_paths(
+        root,
+        inherited_fill=None,
+        inherited_mat=identity,
+        out=collected,
+        override_fill=override_fill,
+    )
+
+    records: list[Tuple[str, str, Tuple[float, float, float, float]]] = []
+    malformed = 0
+
+    for d_raw, fill_hex, mat in collected:
+        try:
+            spt_path = parse_path(d_raw)
+            if len(spt_path) == 0:
+                malformed += 1
+                continue
+
+            if not _is_identity_matrix(mat):
+                spt_path = _apply_affine_to_svg_path(spt_path, mat)
+                clean_d = _ensure_absolute_leading_moveto(spt_path.d())
+            else:
+                clean_d = _ensure_absolute_leading_moveto(d_raw)
+
+            xmin, xmax, ymin, ymax = spt_path.bbox()
+            if not all(math.isfinite(v) for v in (xmin, xmax, ymin, ymax)):
+                malformed += 1
+                continue
+
+            final_hex = (
+                override_fill
+                if override_fill
+                else _snap_to_palette(fill_hex, palette_rgb)
+            )
+            if skip_fill and final_hex == skip_fill:
+                continue
+
+            records.append((clean_d, final_hex, (xmin, xmax, ymin, ymax)))
+        except Exception:
+            malformed += 1
+            continue
+
+    return _parse_viewbox(root), records, malformed
+
+
 def extract_and_filter_paths(
     raw_svg: str,
     target_width_cm: float = 10.0,
-    min_detail_mm: float = 1.5,
+    min_detail_mm: float = 0.8,
     palette_hex_colors: Optional[Sequence[str]] = None,
+    base_silhouette_svg: Optional[str] = None,
+    base_hex_color: Optional[str] = None,
+    fit_viewbox_to_artwork: bool = True,
 ) -> ParsedSVGData:
-    """Parse raw vtracer SVG, apply transforms, compute physical scale, and remove confetti.
+    """Parse traced SVG(s), compute real-world physical scale, and remove confetti.
+
+    When ``base_silhouette_svg`` and ``base_hex_color`` are provided (Stacked
+    Solid-Base mode), the solid base silhouette is placed first as the bottom
+    layer, and all remaining non-base cutout color layers are layered cleanly
+    on top with zero Z-order overlap conflicts.
 
     Any path whose bounding box width AND height are both smaller than
     ``min_detail_mm`` is removed and counted in ``confetti_removed``.
-    When ``palette_hex_colors`` is supplied, path fill colors are snapped to the
-    nearest exact palette color so minor ±1 RGB rounding inside vtracer never
-    splits one vinyl color into duplicate layers.
     """
     target_width_cm = max(0.1, float(target_width_cm))
     min_detail_mm = max(0.0, float(min_detail_mm))
@@ -352,67 +427,54 @@ def extract_and_filter_paths(
             if norm:
                 palette_rgb.append((norm, _hex_to_rgb(norm)))
 
-    parser = etree.XMLParser(recover=True, remove_comments=True, huge_tree=True)
-    raw_bytes = raw_svg.encode("utf-8") if isinstance(raw_svg, str) else raw_svg
-    root = etree.fromstring(raw_bytes, parser=parser)
-    if root is None:
-        raise ValueError("Unable to parse SVG XML.")
+    norm_base_hex = normalize_hex_color(base_hex_color) if base_silhouette_svg else None
 
-    collected: list[Tuple[str, str, Tuple[float, float, float, float, float, float]]] = []
-    identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-    _collect_raw_paths(root, inherited_fill=None, inherited_mat=identity, out=collected)
-
-    # Parse all paths with svgpathtools first so we have exact geometry & fallback bbox.
-    parsed_records: list[Tuple[str, str, Tuple[float, float, float, float]]] = []
+    base_records: list[Tuple[str, str, Tuple[float, float, float, float]]] = []
     malformed_skipped = 0
+    base_vb: Optional[Tuple[float, float, float, float]] = None
 
-    for d_raw, fill_hex, mat in collected:
-        try:
-            spt_path = parse_path(d_raw)
-            if len(spt_path) == 0:
-                malformed_skipped += 1
-                continue
+    if base_silhouette_svg and norm_base_hex:
+        base_vb, base_records, base_malformed = _parse_svg_path_records(
+            base_silhouette_svg,
+            palette_rgb=(),
+            override_fill=norm_base_hex,
+        )
+        malformed_skipped += base_malformed
 
-            if not _is_identity_matrix(mat):
-                spt_path = _apply_affine_to_svg_path(spt_path, mat)
-                clean_d = _ensure_absolute_leading_moveto(spt_path.d())
-            else:
-                clean_d = _ensure_absolute_leading_moveto(d_raw)
+    color_vb, color_records, color_malformed = _parse_svg_path_records(
+        raw_svg,
+        palette_rgb=palette_rgb,
+        skip_fill=norm_base_hex if base_records else None,
+    )
+    malformed_skipped += color_malformed
 
-            xmin, xmax, ymin, ymax = spt_path.bbox()
-            if not all(math.isfinite(v) for v in (xmin, xmax, ymin, ymax)):
-                malformed_skipped += 1
-                continue
+    all_records = base_records + color_records
+    canvas_vb = color_vb or base_vb
 
-            snapped_hex = _snap_to_palette(fill_hex, palette_rgb)
-            parsed_records.append((clean_d, snapped_hex, (xmin, xmax, ymin, ymax)))
-        except Exception:
-            malformed_skipped += 1
-            continue
+    # Compute tight artwork bounds before confetti filtering to get an accurate
+    # mm-per-SVG-unit scale even when the original PNG had transparent padding.
+    if all_records:
+        raw_min_x = min(r[2][0] for r in all_records)
+        raw_max_x = max(r[2][1] for r in all_records)
+        raw_min_y = min(r[2][2] for r in all_records)
+        raw_max_y = max(r[2][3] for r in all_records)
+        art_w = max(1e-3, raw_max_x - raw_min_x)
+        art_h = max(1e-3, raw_max_y - raw_min_y)
+        initial_vb = (raw_min_x, raw_min_y, art_w, art_h) if fit_viewbox_to_artwork else (
+            canvas_vb or (raw_min_x, raw_min_y, art_w, art_h)
+        )
+    else:
+        initial_vb = canvas_vb or (0.0, 0.0, 100.0, 100.0)
 
-    viewbox = _parse_viewbox(root)
-    if viewbox is None:
-        if parsed_records:
-            min_x = min(r[2][0] for r in parsed_records)
-            max_x = max(r[2][1] for r in parsed_records)
-            min_y = min(r[2][2] for r in parsed_records)
-            max_y = max(r[2][3] for r in parsed_records)
-            vb_w = max(1e-3, max_x - min_x)
-            vb_h = max(1e-3, max_y - min_y)
-            viewbox = (min_x, min_y, vb_w, vb_h)
-        else:
-            viewbox = (0.0, 0.0, 100.0, 100.0)
-
-    vb_x, vb_y, vb_w, vb_h = viewbox
     width_mm = target_width_cm * 10.0
-    height_mm = width_mm * (vb_h / vb_w)
-    mm_per_svg_unit = width_mm / vb_w
+    mm_per_svg_unit = width_mm / initial_vb[2]
 
     # Confetti Killer: remove paths where BOTH width and height are < min_detail_mm.
     confetti_removed = 0
     grouped: dict[str, list[PathItem]] = {}
 
-    for clean_d, fill_hex, (xmin, xmax, ymin, ymax) in parsed_records:
+    for clean_d, fill_hex, bbox in all_records:
+        xmin, xmax, ymin, ymax = bbox
         path_w_mm = max(0.0, (xmax - xmin) * mm_per_svg_unit)
         path_h_mm = max(0.0, (ymax - ymin) * mm_per_svg_unit)
 
@@ -426,19 +488,45 @@ def extract_and_filter_paths(
                 fill_hex=fill_hex,
                 width_mm=path_w_mm,
                 height_mm=path_h_mm,
+                bbox=bbox,
             )
         )
 
+    # Recompute tight viewBox on surviving paths so Cricut imports exact target_width_cm
+    # even if stray confetti specks sat outside the main artwork.
+    surviving_items = [item for items in grouped.values() for item in items]
+    if fit_viewbox_to_artwork and surviving_items:
+        s_min_x = min(item.bbox[0] for item in surviving_items)
+        s_max_x = max(item.bbox[1] for item in surviving_items)
+        s_min_y = min(item.bbox[2] for item in surviving_items)
+        s_max_y = max(item.bbox[3] for item in surviving_items)
+        final_vb = (
+            s_min_x,
+            s_min_y,
+            max(1e-3, s_max_x - s_min_x),
+            max(1e-3, s_max_y - s_min_y),
+        )
+    else:
+        final_vb = initial_vb
+
+    final_width_mm = target_width_cm * 10.0
+    final_height_mm = final_width_mm * (final_vb[3] / final_vb[2])
+    final_mm_per_unit = final_width_mm / final_vb[2]
+
     layers = tuple(
-        ParsedLayer(hex_color=color, paths=tuple(items))
+        ParsedLayer(
+            hex_color=color,
+            paths=tuple(items),
+            is_base_layer=(bool(base_records) and color == norm_base_hex),
+        )
         for color, items in grouped.items()
     )
 
     return ParsedSVGData(
-        viewbox=(vb_x, vb_y, vb_w, vb_h),
-        width_mm=width_mm,
-        height_mm=height_mm,
-        mm_per_svg_unit=mm_per_svg_unit,
+        viewbox=final_vb,
+        width_mm=final_width_mm,
+        height_mm=final_height_mm,
+        mm_per_svg_unit=final_mm_per_unit,
         layers=layers,
         confetti_removed=confetti_removed,
         malformed_skipped=malformed_skipped,
@@ -446,7 +534,7 @@ def extract_and_filter_paths(
 
 
 def _format_viewbox(vb: Tuple[float, float, float, float]) -> str:
-    return f"{vb[0]:g} {vb[1]:g} {vb[2]:g} {vb[3]:g}"
+    return f"{vb[0]:.2f} {vb[1]:.2f} {vb[2]:.2f} {vb[3]:.2f}"
 
 
 def _build_svg_root(
@@ -575,6 +663,7 @@ def build_cricut_svg(
                 exported_path_count=emitted,
                 included=is_included,
                 isolated_svg_inline=isolated_svg,
+                is_base_layer=layer.is_base_layer,
             )
         )
 
@@ -606,17 +695,23 @@ def build_cricut_svg(
 def optimize_svg_for_cricut(
     raw_svg: str,
     target_width_cm: float = 10.0,
-    min_detail_mm: float = 1.5,
+    min_detail_mm: float = 0.8,
     excluded_colors: Sequence[str] = (),
     merge_paths: bool = True,
     palette_hex_colors: Optional[Sequence[str]] = None,
+    base_silhouette_svg: Optional[str] = None,
+    base_hex_color: Optional[str] = None,
+    fit_viewbox_to_artwork: bool = True,
 ) -> OptimizedSVGResult:
-    """Run full Cricut SVG optimization from raw vtracer SVG string."""
+    """Run full Cricut SVG optimization from raw traced SVG string(s)."""
     parsed = extract_and_filter_paths(
         raw_svg=raw_svg,
         target_width_cm=target_width_cm,
         min_detail_mm=min_detail_mm,
         palette_hex_colors=palette_hex_colors,
+        base_silhouette_svg=base_silhouette_svg,
+        base_hex_color=base_hex_color,
+        fit_viewbox_to_artwork=fit_viewbox_to_artwork,
     )
     return build_cricut_svg(
         parsed=parsed,

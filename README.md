@@ -1,25 +1,33 @@
 # ✂️ Cricut SVG Layer Studio
 
-A local Python web application built with **Streamlit** that converts raster images (`PNG`, `JPG`, `WEBP`) into clean, physically-scaled, multi-layered **SVG** files optimized for vinyl cutting in **Cricut Design Space**.
+A local Python web application built with **Streamlit** that converts raster images (`PNG`, `JPG`, `WEBP`) into crisp, physically-scaled, multi-layered **SVG** files optimized for vinyl cutting in **Cricut Design Space**.
 
 ## Features
 
-- **Smart Pre-Processing (`core/preprocess.py`)**
+- **Perceptual Color Cleanup (`core/preprocess.py`)**
   - Preserves existing alpha transparency (`cv2.IMREAD_UNCHANGED`) and prevents edge-bleed halos.
   - Optional 2× bicubic upscaling for images under 1200 px on the longest side.
-  - Edge-preserving `cv2.bilateralFilter` denoising to flatten JPEG noise and gradients.
-  - Optional **Auto-remove solid background** based on dominant corner color and configurable tolerance.
-  - K-Means color quantization (`2–12` flat colors) run exclusively on opaque pixels, followed by a 3×3 categorical mode filter to eliminate 1–2 px anti-aliasing speckles.
-- **Spline Vectorization (`core/vectorize.py`)**
-  - Wraps `vtracer` in color spline mode with **Stacked (Vinyl Layering)** and **Cutout (No Overlap)** modes plus full advanced settings.
+  - Calibrated edge-preserving `cv2.bilateralFilter` denoising that flattens JPEG artifacts while keeping thin outlines and facial details crisp.
+  - Optional **Auto-remove solid background** based on dominant corner color (with border-connected flood fill for dark backgrounds so interior black outlines are never erased).
+  - **CIELAB sqrt-histogram-weighted K-Means** (`2–16` flat colors) run exclusively on opaque pixels with median cluster colors so vivid accents stay distinct, followed by an outline-preserving isolated-speckle filter.
+- **Zero-Conflict Cricut Tracing (`core/vectorize.py`)**
+  - **Stacked (Vinyl Layering)**: automatically generates a single solid dark base silhouette underneath seamless non-overlapping color layers so thin outlines, eyes, and lettering shine through cleanly with zero tedious weeding and zero Z-order conflicts when merged.
+  - **Cutout (No Overlap)**: slices all colors like a puzzle with zero vinyl overlap (ideal for glitter HTV or infusible ink).
 - **Cricut Post-Processing (`core/cricut_optimizer.py`)**
-  - Sets real-world physical `width` / `height` in `mm` with an accurate `viewBox` so Cricut Design Space imports artwork at the exact target width (`cm`).
+  - Tightly fits the SVG `viewBox` to the surviving artwork and sets exact real-world `width` / `height` in `mm` so Cricut Design Space imports artwork at the exact target width (`cm`).
   - **Confetti Killer**: computes exact path bounding boxes via `svgpathtools` and filters out tiny un-weedable shapes whose width and height are both below your real-world `mm` threshold.
-  - **Layer Grouping & Compound Path Merging**: groups surviving paths into `<g id="Group_#HEX">` and optionally merges each color into a single compound `<path id="Layer_#HEX">` with clean fills (`stroke="none"`) so Cricut cuts each color together without manual **Attach**.
+  - **Layer Grouping & Compound Path Merging**: groups surviving paths into `<g id="Group_#HEX">` and optionally merges each color into a single compound `<path id="Layer_#HEX" stroke="none">` so Cricut cuts each color together without manual **Attach**.
 - **Interactive Studio UI (`app.py`)**
   - Live metrics bar (Total Layers, Total Paths, Confetti Paths Removed, Output Dimensions).
   - **Overview** tab comparing Original, Preprocessed Flat Colors, and Final SVG Preview side-by-side.
-  - **Layer Inspector** grid with color swatches, path counts, isolated layer previews, and instant include/exclude checkboxes powered by `st.cache_data`.
+  - **Layer Inspector** grid with color swatches, base-layer indicator, path counts, isolated layer previews, and instant include/exclude checkboxes backed by `st.cache_data`.
+
+## Recommended Settings for Detailed Cartoons / Illustrations
+
+- **Number of Vinyl Colors**: `10–14` (use `4–6` for simple logos)
+- **Layering Mode**: `Stacked (Vinyl Layering)`
+- **Confetti Filter**: `0.5–0.8 mm` (keeps eyes, pupils, and fine details intact while removing dust specks)
+- **Smoothing Strength**: `1–3` (preserves sharp lines and corners)
 
 ## Project Structure
 
@@ -30,9 +38,9 @@ cricut-svg-layer-studio/
 ├── README.md                 # Setup and usage instructions
 └── core/
     ├── __init__.py
-    ├── preprocess.py         # Upscaling, denoising, alpha/bg handling, K-Means
-    ├── vectorize.py          # vtracer wrapper
-    └── cricut_optimizer.py   # Physical scale, confetti killer, layer merging
+    ├── preprocess.py         # Upscaling, denoising, alpha/bg handling, CIELAB K-Means
+    ├── vectorize.py          # vtracer wrapper (color cutout + solid base silhouette)
+    └── cricut_optimizer.py   # Tight physical scale, confetti killer, layer merging
 ```
 
 ## Setup & Run
@@ -48,5 +56,3 @@ pip install -r requirements.txt
 # 3. Launch the Streamlit app
 streamlit run app.py
 ```
-
-Then open the local URL printed by Streamlit (typically `http://localhost:8501`) in your browser.

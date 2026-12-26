@@ -1,8 +1,9 @@
 """Image preprocessing pipeline for Cricut SVG Layer Studio.
 
 Handles image loading (preserving alpha), optional 2x bicubic upscaling,
-edge-preserving bilateral denoising, alpha/background separation, and
-K-Means color quantization with mode filtering.
+calibrated edge-preserving bilateral denoising, alpha/background separation,
+perceptual CIELAB sqrt-histogram-weighted K-Means color quantization, and
+outline-preserving isolated-speckle filtering.
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ class PreprocessResult:
     """Output of the image preprocessing pipeline."""
 
     rgba_image: np.ndarray  # HxWx4 uint8 RGBA array
-    png_bytes: bytes  # Encoded lossless PNG bytes (RGBA)
+    png_bytes: bytes  # Encoded lossless RGBA PNG of flat quantized colors
+    silhouette_png_bytes: bytes  # Black-on-white PNG of solid opaque silhouette
     hex_colors: list[str]  # Uppercase #RRGGBB palette sorted by pixel area desc
+    recommended_base_hex: Optional[str]  # Dark outline color for solid Cricut base layer
     original_size: Tuple[int, int]  # (width, height)
     processed_size: Tuple[int, int]  # (width, height)
     was_upscaled: bool
@@ -33,10 +36,15 @@ class PreprocessResult:
 
 def _bgr_to_hex(bgr: np.ndarray) -> str:
     """Convert a 3-element BGR sequence to an uppercase #RRGGBB string."""
-    b, g, r = int(np.clip(round(float(bgr[0])), 0, 255)), int(
-        np.clip(round(float(bgr[1])), 0, 255)
-    ), int(np.clip(round(float(bgr[2])), 0, 255))
+    b = int(np.clip(round(float(bgr[0])), 0, 255))
+    g = int(np.clip(round(float(bgr[1])), 0, 255))
+    r = int(np.clip(round(float(bgr[2])), 0, 255))
     return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _bgr_luminance(bgr: np.ndarray) -> float:
+    """Compute Rec. 601 perceived luminance in [0, 255] from BGR."""
+    return float(0.114 * bgr[0] + 0.587 * bgr[1] + 0.299 * bgr[2])
 
 
 def load_image_bgra(source: Union[bytes, str, Path]) -> np.ndarray:
@@ -171,11 +179,31 @@ def _detect_and_remove_solid_background(
     pooled_corner_pixels = np.vstack([corner_pixels_list[idx] for idx in best_group_indices])
     dominant_bgr = np.median(pooled_corner_pixels, axis=0).astype(np.float32)
 
-    # Compute Euclidean distance in BGR space from dominant corner color.
+    # Compute Euclidean distance in float32 BGR space from dominant corner color.
     diff = bgr.astype(np.float32) - dominant_bgr.reshape(1, 1, 3)
     dist = np.sqrt(np.sum(diff * diff, axis=2))
+    bg_candidates = opaque_mask & (dist <= float(max(0, tolerance)))
 
-    bg_mask = dist <= float(max(0, tolerance))
+    # If the detected background is dark, restrict removal to border-connected
+    # components so interior black outlines/eyes are never accidentally erased.
+    if _bgr_luminance(dominant_bgr) < 95.0:
+        _, cc_labels = cv2.connectedComponents(bg_candidates.astype(np.uint8))
+        border_ids = set(
+            np.unique(
+                np.concatenate(
+                    [
+                        cc_labels[0, :],
+                        cc_labels[-1, :],
+                        cc_labels[:, 0],
+                        cc_labels[:, -1],
+                    ]
+                )
+            )
+        ) - {0}
+        bg_mask = np.isin(cc_labels, list(border_ids))
+    else:
+        bg_mask = bg_candidates
+
     updated_opaque = opaque_mask & (~bg_mask)
 
     # Guard: if auto-removal would erase the entire image, keep original mask.
@@ -189,91 +217,131 @@ def _quantize_opaque_pixels(
     bgr: np.ndarray,
     opaque_mask: np.ndarray,
     num_colors: int,
-    max_kmeans_samples: int = 150_000,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Run K-Means clustering exclusively on opaque pixels.
+    """Run perceptual CIELAB sqrt-histogram-weighted K-Means on opaque pixels.
+
+    Weighting a 24x24x24 Lab color histogram by ``sqrt(count)`` prevents huge
+    shaded regions from hogging multiple clusters while preserving smaller vivid
+    vinyl accents (e.g., pink, orange, red, cyan). Final cluster colors use the
+    per-cluster median BGR to stay crisp and vibrant instead of muddy averages.
 
     Returns:
         label_map: HxW int32 array where transparent pixels are -1 and opaque
             pixels are in [0, effective_k - 1].
-        centers_bgr: (effective_k, 3) uint8 array of cluster centroid colors.
+        centers_bgr: (effective_k, 3) uint8 array of crisp cluster colors.
     """
     h, w = bgr.shape[:2]
     label_map = np.full((h, w), -1, dtype=np.int32)
-    opaque_pixels = bgr[opaque_mask]
+    opaque_bgr = bgr[opaque_mask]
 
-    if opaque_pixels.shape[0] == 0:
+    if opaque_bgr.shape[0] == 0:
         return label_map, np.zeros((0, 3), dtype=np.uint8)
 
     k_requested = max(1, int(num_colors))
 
-    # Check unique colors efficiently when image might already be flat.
-    sample_check = opaque_pixels
-    if opaque_pixels.shape[0] > max_kmeans_samples:
-        step = max(1, opaque_pixels.shape[0] // max_kmeans_samples)
-        sample_check = opaque_pixels[::step][:max_kmeans_samples]
-
-    unique_colors = np.unique(sample_check, axis=0)
-    if unique_colors.shape[0] <= k_requested:
-        # Exact palette without needing random initialization.
-        centers_bgr = unique_colors.astype(np.uint8)
+    # Fast exact-palette check for already flat graphics.
+    step_check = max(1, opaque_bgr.shape[0] // 100_000)
+    unique_bgr = np.unique(opaque_bgr[::step_check], axis=0)
+    if unique_bgr.shape[0] <= k_requested:
+        centers_bgr = unique_bgr.astype(np.uint8)
         diffs = (
-            opaque_pixels.astype(np.float32)[:, None, :]
+            opaque_bgr.astype(np.float32)[:, None, :]
             - centers_bgr.astype(np.float32)[None, :, :]
         )
         nearest = np.argmin(np.sum(diffs * diffs, axis=2), axis=1).astype(np.int32)
         label_map[opaque_mask] = nearest
         return label_map, centers_bgr
 
-    effective_k = min(k_requested, sample_check.shape[0])
-    train_data = sample_check.astype(np.float32)
+    # Convert opaque pixels to CIELAB with slight chroma emphasis so shadows of
+    # one hue merge before distinct hues collapse into each other.
+    lab_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab_op = lab_full[opaque_mask]
+    opaque_feat = np.empty_like(lab_op)
+    opaque_feat[:, 0] = lab_op[:, 0] * 0.85
+    opaque_feat[:, 1] = (lab_op[:, 1] - 128.0) * 1.25
+    opaque_feat[:, 2] = (lab_op[:, 2] - 128.0) * 1.25
+
+    # Build a 24x24x24 Lab histogram and weight bins by sqrt(count).
+    bins = 24
+    b0 = np.clip((lab_op[:, 0] / 256.0 * bins).astype(np.int32), 0, bins - 1)
+    b1 = np.clip((lab_op[:, 1] / 256.0 * bins).astype(np.int32), 0, bins - 1)
+    b2 = np.clip((lab_op[:, 2] / 256.0 * bins).astype(np.int32), 0, bins - 1)
+    bin_ids = b0 * (bins * bins) + b1 * bins + b2
+
+    uniq_bins, inv, counts = np.unique(bin_ids, return_inverse=True, return_counts=True)
+    bin_feats = np.zeros((len(uniq_bins), 3), dtype=np.float32)
+    for ch in range(3):
+        bin_feats[:, ch] = np.bincount(inv, weights=opaque_feat[:, ch]) / counts
+
+    # Filter out ultra-tiny anti-aliasing fringe bins when enough bins remain.
+    min_bin_px = max(1, int(opaque_feat.shape[0] * 0.00015))
+    keep = counts >= min_bin_px
+    if int(np.sum(keep)) >= k_requested:
+        train_bins = bin_feats[keep]
+        train_weights = np.sqrt(counts[keep].astype(np.float64))
+    else:
+        train_bins = bin_feats
+        train_weights = np.sqrt(counts.astype(np.float64))
+
+    effective_k = min(k_requested, train_bins.shape[0])
+    reps = np.maximum(
+        1,
+        np.rint(train_weights / max(train_weights.sum(), 1e-9) * 40_000).astype(np.int32),
+    )
+    train_data = np.repeat(train_bins, reps, axis=0).astype(np.float32)
+    if train_data.shape[0] < effective_k:
+        train_data = opaque_feat[: max(effective_k, min(opaque_feat.shape[0], 40_000))].astype(
+            np.float32
+        )
+        effective_k = min(k_requested, train_data.shape[0])
 
     cv2.setRNGSeed(42)
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 1.0)
-    _, train_labels, centers = cv2.kmeans(
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.25)
+    _, _, centers = cv2.kmeans(
         train_data,
         effective_k,
         None,
         criteria,
-        attempts=3,
+        attempts=8,
         flags=cv2.KMEANS_PP_CENTERS,
     )
 
-    centers_bgr = np.clip(np.rint(centers), 0, 255).astype(np.uint8)
+    # Assign every opaque pixel to its nearest perceptual Lab centroid in chunks.
+    centers_f = centers.astype(np.float32)
+    n_opaque = opaque_feat.shape[0]
+    labels_opaque = np.empty(n_opaque, dtype=np.int32)
+    chunk_size = 200_000
+    for start in range(0, n_opaque, chunk_size):
+        end = min(start + chunk_size, n_opaque)
+        chunk = opaque_feat[start:end]
+        dists = (
+            np.sum(chunk * chunk, axis=1, keepdims=True)
+            - 2.0 * (chunk @ centers_f.T)
+            + np.sum(centers_f * centers_f, axis=1)[None, :]
+        )
+        labels_opaque[start:end] = np.argmin(dists, axis=1).astype(np.int32)
 
-    if opaque_pixels.shape[0] == train_data.shape[0]:
-        labels_opaque = train_labels.ravel().astype(np.int32)
-    else:
-        # Assign every opaque pixel to its closest K-Means centroid in chunks to bound RAM.
-        centers_f = centers.astype(np.float32)
-        n_opaque = opaque_pixels.shape[0]
-        labels_opaque = np.empty(n_opaque, dtype=np.int32)
-        chunk_size = 200_000
-        for start in range(0, n_opaque, chunk_size):
-            end = min(start + chunk_size, n_opaque)
-            chunk = opaque_pixels[start:end].astype(np.float32)
-            # Squared Euclidean distance: ||x - c||^2
-            dists = (
-                np.sum(chunk * chunk, axis=1, keepdims=True)
-                - 2.0 * (chunk @ centers_f.T)
-                + np.sum(centers_f * centers_f, axis=1)[None, :]
-            )
-            labels_opaque[start:end] = np.argmin(dists, axis=1).astype(np.int32)
+    # Use median BGR per cluster for vivid, clean vinyl colors.
+    centers_bgr = np.zeros((effective_k, 3), dtype=np.uint8)
+    for idx in range(effective_k):
+        cluster_pixels = opaque_bgr[labels_opaque == idx]
+        if cluster_pixels.shape[0] > 0:
+            centers_bgr[idx] = np.median(cluster_pixels, axis=0).astype(np.uint8)
 
     label_map[opaque_mask] = labels_opaque
     return label_map, centers_bgr
 
 
-def _mode_filter_labels(
+def _outline_preserving_mode_filter(
     label_map: np.ndarray,
     opaque_mask: np.ndarray,
     num_labels: int,
-    kernel_size: int = 3,
 ) -> np.ndarray:
-    """Apply an exact spatial mode filter on opaque pixels to remove 1-2px speckles.
+    """Remove isolated 1-2px speckles while preserving continuous thin 1px outlines.
 
-    Unlike ``cv2.medianBlur`` on categorical label indices, a majority-vote mode
-    filter never synthesizes unrelated intermediate color indices at boundaries.
+    Only pixels with at most 2 matching pixels in their 3x3 neighborhood (isolated
+    single dots or 2px pairs) are reassigned to the majority neighbor color.
+    Continuous thin outlines (3+ matching pixels in 3x3) remain completely intact.
     """
     if num_labels <= 1 or not np.any(opaque_mask):
         return label_map
@@ -281,41 +349,57 @@ def _mode_filter_labels(
     h, w = label_map.shape
     best_counts = np.full((h, w), -1.0, dtype=np.float32)
     best_labels = label_map.copy()
+    own_counts = np.zeros((h, w), dtype=np.float32)
 
     for label_idx in range(num_labels):
         binary = (label_map == label_idx).astype(np.float32)
-        counts = cv2.boxFilter(binary, -1, (kernel_size, kernel_size), normalize=False)
+        counts = cv2.boxFilter(binary, -1, (3, 3), normalize=False)
+        is_this = label_map == label_idx
+        own_counts[is_this] = counts[is_this]
+
         better = opaque_mask & (counts > best_counts)
         best_counts[better] = counts[better]
         best_labels[better] = label_idx
 
-    best_labels[~opaque_mask] = -1
-    return best_labels
+    isolated = opaque_mask & (own_counts <= 2.5)
+    result = label_map.copy()
+    result[isolated] = best_labels[isolated]
+    result[~opaque_mask] = -1
+    return result
+
+
+def _detect_recommended_base_hex(
+    label_map: np.ndarray,
+    centers_bgr: np.ndarray,
+) -> Optional[str]:
+    """Identify a dark outline/base color suitable for a solid vinyl base silhouette.
+
+    Returns the darkest surviving color if its perceived luminance is below 95
+    (dark black/charcoal/navy/dark brown) so Stacked mode can place a solid base
+    silhouette underneath non-overlapping colored layers.
+    """
+    opaque = label_map >= 0
+    if not np.any(opaque) or centers_bgr.shape[0] < 2:
+        return None
+
+    surviving_labels = np.unique(label_map[opaque])
+    darkest_idx = min(surviving_labels, key=lambda idx: _bgr_luminance(centers_bgr[idx]))
+    if _bgr_luminance(centers_bgr[darkest_idx]) < 95.0:
+        return _bgr_to_hex(centers_bgr[darkest_idx])
+    return None
 
 
 def preprocess_image(
     source: Union[bytes, str, Path],
-    num_colors: int = 5,
-    smoothing_strength: int = 5,
+    num_colors: int = 8,
+    smoothing_strength: int = 2,
     auto_remove_bg: bool = False,
     bg_tolerance: int = 32,
     enable_upscale: bool = True,
     upscale_threshold_px: int = 1200,
     max_dimension_px: int = 2400,
 ) -> PreprocessResult:
-    """Run the full preprocessing pipeline on a raster image.
-
-    Steps:
-        1. Load image preserving alpha (``cv2.IMREAD_UNCHANGED``).
-        2. Cap extremely large images to ``max_dimension_px`` for responsiveness.
-        3. Optionally upscale 2x with ``cv2.INTER_CUBIC`` if longest side < 1200px.
-        4. Apply edge-preserving ``cv2.bilateralFilter`` denoising on RGB channels.
-        5. Separate transparency (``alpha < 128``) and optionally remove solid
-           corner background color within ``bg_tolerance``.
-        6. Quantize opaque pixels to ``num_colors`` flat colors via ``cv2.kmeans``.
-        7. Clean isolated 1-2px speckles with a 3x3 categorical mode filter.
-        8. Emit a clean RGBA PNG and sorted uppercase ``#RRGGBB`` color list.
-    """
+    """Run the full preprocessing pipeline on a raster image."""
     bgra = load_image_bgra(source)
     orig_h, orig_w = bgra.shape[:2]
 
@@ -338,7 +422,6 @@ def preprocess_image(
     # Optional 2x bicubic upscaling when longest side < 1200px.
     h, w = bgr.shape[:2]
     if enable_upscale and max(h, w) < upscale_threshold_px:
-        # Pad RGB into transparent border pixels first so bicubic avoids dark halos.
         bgr_padded = _pad_transparent_edges(bgr, opaque_mask, radius=4)
         new_w, new_h = w * 2, h * 2
         bgr = cv2.resize(bgr_padded, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
@@ -346,16 +429,21 @@ def preprocess_image(
         opaque_mask = alpha >= 128
         was_upscaled = True
 
-    # Edge-preserving denoising via bilateralFilter.
+    # Calibrated edge-preserving denoising via bilateralFilter.
     strength = int(np.clip(smoothing_strength, 0, 10))
     if strength > 0:
         bgr_for_filter = _pad_transparent_edges(bgr, opaque_mask, radius=6)
-        # Scale bilateral parameters smoothly with user strength (1..10).
-        diameter = 5 + (strength // 2) * 2  # 5, 7, 9, 11, 13, 15
-        sigma_color = float(15 + strength * 12)
-        sigma_space = float(15 + strength * 10)
+        if strength <= 3:
+            # Gentle denoising that removes JPEG artifacts without blurring outlines.
+            diameter = 5
+            sigma_color = float(12 + strength * 8)
+            sigma_space = float(10 + strength * 6)
+        else:
+            diameter = 5 + ((strength - 2) // 2) * 2
+            sigma_color = float(20 + strength * 10)
+            sigma_space = float(16 + strength * 8)
         bgr = cv2.bilateralFilter(bgr_for_filter, diameter, sigma_color, sigma_space)
-        if strength >= 7:
+        if strength >= 8:
             bgr = cv2.bilateralFilter(bgr, diameter, sigma_color, sigma_space)
 
     # Optional solid background auto-removal using dominant corner color.
@@ -365,16 +453,16 @@ def preprocess_image(
             bgr, opaque_mask, tolerance=int(bg_tolerance)
         )
 
-    # Quantize ONLY opaque pixels using K-Means.
+    # Perceptual CIELAB K-Means exclusively on opaque pixels.
     label_map, centers_bgr = _quantize_opaque_pixels(bgr, opaque_mask, num_colors)
 
-    # Remove 1-2px isolated anti-aliasing speckles on the quantized label map.
+    # Clean isolated 1-2px anti-aliasing speckles without eroding thin outlines.
     if centers_bgr.shape[0] > 1:
-        label_map = _mode_filter_labels(
-            label_map, opaque_mask, num_labels=centers_bgr.shape[0], kernel_size=3
+        label_map = _outline_preserving_mode_filter(
+            label_map, opaque_mask, num_labels=centers_bgr.shape[0]
         )
 
-    # Reconstruct clean flat-color RGBA output.
+    # Reconstruct clean flat-color RGBA output and solid silhouette mask PNG.
     proc_h, proc_w = label_map.shape
     out_bgra = np.zeros((proc_h, proc_w, 4), dtype=np.uint8)
     final_opaque = label_map >= 0
@@ -384,7 +472,6 @@ def preprocess_image(
         out_bgra[final_opaque, :3] = centers_bgr[label_map[final_opaque]]
         out_bgra[final_opaque, 3] = 255
 
-        # Count remaining pixels per cluster and sort largest-area color first.
         unique_labels, counts = np.unique(label_map[final_opaque], return_counts=True)
         order = np.argsort(-counts)
         seen_hex: set[str] = set()
@@ -394,15 +481,24 @@ def preprocess_image(
                 seen_hex.add(hex_val)
                 hex_colors.append(hex_val)
 
-    ok, encoded = cv2.imencode(".png", out_bgra)
-    if not ok:
+    recommended_base_hex = _detect_recommended_base_hex(label_map, centers_bgr)
+
+    # Build a crisp black-on-white silhouette PNG for vtracer binary mode.
+    sil_bgra = np.full((proc_h, proc_w, 4), 255, dtype=np.uint8)
+    sil_bgra[final_opaque] = (0, 0, 0, 255)
+
+    ok_color, encoded_color = cv2.imencode(".png", out_bgra)
+    ok_sil, encoded_sil = cv2.imencode(".png", sil_bgra)
+    if not ok_color or not ok_sil:
         raise RuntimeError("Failed to encode preprocessed RGBA image as PNG.")
 
     rgba_image = cv2.cvtColor(out_bgra, cv2.COLOR_BGRA2RGBA)
     return PreprocessResult(
         rgba_image=rgba_image,
-        png_bytes=encoded.tobytes(),
+        png_bytes=encoded_color.tobytes(),
+        silhouette_png_bytes=encoded_sil.tobytes(),
         hex_colors=hex_colors,
+        recommended_base_hex=recommended_base_hex,
         original_size=(orig_w, orig_h),
         processed_size=(proc_w, proc_h),
         was_upscaled=was_upscaled,

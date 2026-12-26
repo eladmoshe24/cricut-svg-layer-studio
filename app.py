@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -22,7 +22,7 @@ from core.cricut_optimizer import (
     extract_and_filter_paths,
 )
 from core.preprocess import PreprocessResult, load_image_bgra, preprocess_image
-from core.vectorize import VectorizeSettings, vectorize_png_bytes
+from core.vectorize import VectorizeSettings, vectorize_for_cricut
 
 # ---------------------------------------------------------------------------
 # Page Configuration & Styling
@@ -103,12 +103,13 @@ CUSTOM_CSS = """
     .swatch-row {
         display: flex;
         align-items: center;
-        gap: 10px;
+        gap: 8px;
         margin-bottom: 6px;
+        flex-wrap: wrap;
     }
     .color-swatch {
-        width: 26px;
-        height: 26px;
+        width: 24px;
+        height: 24px;
         border-radius: 6px;
         border: 1px solid rgba(0, 0, 0, 0.25);
         flex-shrink: 0;
@@ -117,11 +118,19 @@ CUSTOM_CSS = """
     .hex-label {
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-weight: 700;
-        font-size: 0.95rem;
+        font-size: 0.92rem;
+    }
+    .base-badge {
+        font-size: 0.72rem;
+        font-weight: 600;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: rgba(16, 185, 129, 0.16);
+        color: #047857;
     }
     .path-badge {
         margin-left: auto;
-        font-size: 0.8rem;
+        font-size: 0.78rem;
         padding: 2px 8px;
         border-radius: 999px;
         background: rgba(100, 116, 139, 0.14);
@@ -167,27 +176,35 @@ def _cached_preprocess(
 @st.cache_data(show_spinner=False)
 def _cached_vectorize(
     png_bytes: bytes,
-    hierarchical: str,
+    silhouette_png_bytes: bytes,
+    use_solid_base: bool,
     filter_speckle: int,
     corner_threshold: int,
     path_precision: int,
     length_threshold: float,
     splice_threshold: int,
-) -> str:
+) -> Tuple[str, Optional[str]]:
     settings = VectorizeSettings(
-        hierarchical="cutout" if hierarchical == "cutout" else "stacked",
+        hierarchical="stacked" if use_solid_base else "cutout",
         filter_speckle=filter_speckle,
         corner_threshold=corner_threshold,
         path_precision=path_precision,
         length_threshold=length_threshold,
         splice_threshold=splice_threshold,
     )
-    return vectorize_png_bytes(png_bytes, settings=settings)
+    return vectorize_for_cricut(
+        png_bytes=png_bytes,
+        silhouette_png_bytes=silhouette_png_bytes,
+        use_solid_base=use_solid_base,
+        settings=settings,
+    )
 
 
 @st.cache_data(show_spinner=False)
 def _cached_extract_and_filter(
     raw_svg: str,
+    base_silhouette_svg: Optional[str],
+    base_hex_color: Optional[str],
     target_width_cm: float,
     min_detail_mm: float,
     palette_hex_colors: Tuple[str, ...],
@@ -197,6 +214,9 @@ def _cached_extract_and_filter(
         target_width_cm=target_width_cm,
         min_detail_mm=min_detail_mm,
         palette_hex_colors=palette_hex_colors,
+        base_silhouette_svg=base_silhouette_svg,
+        base_hex_color=base_hex_color,
+        fit_viewbox_to_artwork=True,
     )
 
 
@@ -218,17 +238,11 @@ def _generate_sample_sticker_png() -> bytes:
     cv2.circle(bgra, (cx + 75, cy - 80), 56, (97, 162, 244, 255), -1)
 
     # Coral mountain peak (#E76F51 -> BGR: 81, 111, 231)
-    mtn_back = np.array(
-        [[110, 415], [275, 200], [430, 415]],
-        dtype=np.int32,
-    )
+    mtn_back = np.array([[110, 415], [275, 200], [430, 415]], dtype=np.int32)
     cv2.fillPoly(bgra, [mtn_back], (81, 111, 231, 255))
 
     # Deep navy foreground peak
-    mtn_front = np.array(
-        [[210, 445], [385, 240], [530, 445]],
-        dtype=np.int32,
-    )
+    mtn_front = np.array([[210, 445], [385, 240], [530, 445]], dtype=np.int32)
     cv2.fillPoly(bgra, [mtn_front], (87, 53, 29, 255))
 
     # Snow caps in cream
@@ -247,7 +261,7 @@ def _generate_sample_sticker_png() -> bytes:
     cv2.circle(bgra, (cx, cy), 253, (87, 53, 29, 255), 34)
     cv2.circle(bgra, (cx, cy), 223, (238, 250, 241, 255), 26)
 
-    # Add a few tiny 2x2 confetti dots near the corner to demonstrate Confetti Killer
+    # Tiny confetti dots near the corner to demonstrate Confetti Killer
     bgra[36:39, 36:39] = (81, 111, 231, 255)
     bgra[48:51, 52:55] = (97, 162, 244, 255)
 
@@ -294,10 +308,13 @@ with st.sidebar:
     num_colors = st.slider(
         "Number of Vinyl Colors",
         min_value=2,
-        max_value=12,
-        value=5,
+        max_value=16,
+        value=8,
         step=1,
-        help="Reduces opaque pixels to this many flat vinyl colors using K-Means.",
+        help=(
+            "Use 4–6 for simple logos, or 10–14 for detailed multi-color cartoon "
+            "illustrations. Uses perceptual CIELAB clustering to keep bright hues distinct."
+        ),
     )
 
     layer_mode_label = st.radio(
@@ -305,11 +322,12 @@ with st.sidebar:
         options=["Stacked (Vinyl Layering)", "Cutout (No Overlap)"],
         index=0,
         help=(
-            "Stacked overlaps base layers underneath top details (easiest alignment "
-            "for layered vinyl). Cutout slices layers like a puzzle with no overlap."
+            "Stacked puts one solid dark base silhouette underneath clean non-overlapping "
+            "color layers (easiest weeding, no gaps, crisp outlines & eyes). "
+            "Cutout slices all colors like a puzzle with zero vinyl overlap."
         ),
     )
-    hierarchical_mode = "stacked" if layer_mode_label.startswith("Stacked") else "cutout"
+    is_stacked_mode = layer_mode_label.startswith("Stacked")
 
     st.divider()
     st.subheader("Cricut Mat & Weeding")
@@ -321,18 +339,18 @@ with st.sidebar:
         value=10.0,
         step=0.5,
         format="%.1f",
-        help="Physical width written into the SVG in mm so Cricut imports at exact scale.",
+        help="Exact physical artwork width written in mm so Cricut imports at exact scale.",
     )
 
     min_detail_mm = st.slider(
         "Confetti Filter: Min Cut Detail (mm)",
         min_value=0.0,
         max_value=5.0,
-        value=1.5,
+        value=0.8,
         step=0.1,
         help=(
             "Removes tiny un-weedable 'confetti' shapes whose width AND height are "
-            "both smaller than this threshold."
+            "both smaller than this threshold. Keep around 0.5–1.0 mm to preserve eyes & faces."
         ),
     )
 
@@ -352,9 +370,9 @@ with st.sidebar:
         "Smoothing Strength",
         min_value=0,
         max_value=10,
-        value=5,
+        value=2,
         step=1,
-        help="Edge-preserving bilateral denoising strength to flatten JPEG artifacts.",
+        help="Keep low (0–3) for crisp cartoons & illustrations; increase (5–8) for noisy photos.",
     )
 
     auto_remove_bg = st.toggle(
@@ -384,7 +402,7 @@ with st.sidebar:
             "Filter Speckle (px)",
             min_value=0,
             max_value=64,
-            value=8,
+            value=4,
             step=1,
             help="Discard raw pixel patches smaller than this area during tracing.",
         )
@@ -392,9 +410,9 @@ with st.sidebar:
             "Corner Threshold (deg)",
             min_value=0,
             max_value=180,
-            value=60,
+            value=45,
             step=1,
-            help="Minimum angle to be treated as a sharp corner.",
+            help="Minimum angle treated as a sharp corner (lower = sharper corners).",
         )
         path_precision = st.slider(
             "Path Precision (decimals)",
@@ -408,15 +426,15 @@ with st.sidebar:
             "Segment Length Threshold",
             min_value=1.0,
             max_value=20.0,
-            value=4.0,
+            value=2.5,
             step=0.5,
-            help="Minimum curve segment length before subdividing.",
+            help="Minimum curve segment length (lower = tighter detail fidelity).",
         )
         splice_threshold = st.slider(
             "Splice Threshold (deg)",
             min_value=0,
             max_value=180,
-            value=45,
+            value=35,
             step=1,
             help="Minimum angle difference to splice adjacent splines.",
         )
@@ -428,13 +446,12 @@ with st.sidebar:
 st.markdown('<h1 class="studio-header">✂️ Cricut SVG Layer Studio</h1>', unsafe_allow_html=True)
 st.markdown(
     '<p class="studio-subtitle">'
-    "Convert raster artwork into clean, physically-scaled, weeding-friendly multi-layer SVGs "
+    "Convert raster artwork into crisp, physically-scaled, weeding-friendly multi-layer SVGs "
     "ready for Cricut Design Space."
     "</p>",
     unsafe_allow_html=True,
 )
 
-# Resolve active input image bytes and filename stem
 image_bytes: bytes | None = None
 file_stem = "cricut_design"
 
@@ -452,22 +469,22 @@ if image_bytes is None:
     )
     c1, c2, c3 = st.columns(3)
     with c1:
-        st.markdown("#### 1. Clean & Quantize")
+        st.markdown("#### 1. Perceptual Color Cleanup")
         st.caption(
-            "Preserves transparency, optionally upscales small images 2x, removes JPEG "
-            "noise with bilateral filtering, and flattens opaque pixels into crisp K-Means colors."
+            "Preserves transparency, upscales small artwork 2×, keeps thin outlines intact, "
+            "and quantizes in CIELAB space so bright accents stay vivid."
         )
     with c2:
-        st.markdown("#### 2. Spline Vectorization")
+        st.markdown("#### 2. Zero-Conflict Cricut Tracing")
         st.caption(
-            "Traces flat color regions into smooth Bézier splines in Stacked (vinyl layering) "
-            "or Cutout (zero overlap) mode."
+            "Builds a solid dark base silhouette under seamless non-overlapping color layers "
+            "(Stacked) or pure puzzle-fit layers (Cutout) — no buried details."
         )
     with c3:
-        st.markdown("#### 3. Cricut Optimization")
+        st.markdown("#### 3. Exact Scale & Confetti Killer")
         st.caption(
-            "Applies exact physical mm dimensions, removes tiny un-weedable confetti paths, "
-            "and merges each color into a ready-to-cut compound layer."
+            "Fits the SVG tightly to your exact physical cm width, removes tiny un-weedable "
+            "specks in mm, and merges each color into a ready-to-cut compound layer."
         )
     st.stop()
 
@@ -494,9 +511,12 @@ try:
             )
             st.stop()
 
-        raw_svg = _cached_vectorize(
+        use_solid_base = is_stacked_mode and (pre_result.recommended_base_hex is not None)
+
+        raw_svg, base_svg = _cached_vectorize(
             png_bytes=pre_result.png_bytes,
-            hierarchical=hierarchical_mode,
+            silhouette_png_bytes=pre_result.silhouette_png_bytes,
+            use_solid_base=use_solid_base,
             filter_speckle=filter_speckle,
             corner_threshold=corner_threshold,
             path_precision=path_precision,
@@ -506,6 +526,8 @@ try:
 
         parsed_svg = _cached_extract_and_filter(
             raw_svg=raw_svg,
+            base_silhouette_svg=base_svg,
+            base_hex_color=pre_result.recommended_base_hex if use_solid_base else None,
             target_width_cm=float(target_width_cm),
             min_detail_mm=float(min_detail_mm),
             palette_hex_colors=tuple(pre_result.hex_colors),
@@ -521,7 +543,7 @@ pipeline_sig = hashlib.sha1(
     (
         hashlib.sha1(image_bytes).hexdigest()
         + f"|{num_colors}|{smoothing_strength}|{auto_remove_bg}|{bg_tolerance}|"
-        + f"{enable_upscale}|{hierarchical_mode}|{filter_speckle}|{corner_threshold}|"
+        + f"{enable_upscale}|{use_solid_base}|{filter_speckle}|{corner_threshold}|"
         + f"{path_precision}|{length_threshold}|{splice_threshold}|"
         + f"{target_width_cm:.2f}|{min_detail_mm:.2f}"
     ).encode("utf-8")
@@ -604,6 +626,8 @@ with info_col:
         notes.append("2× bicubic upscaled")
     elif pre_result.was_downscaled:
         notes.append("auto-capped for speed")
+    if use_solid_base and pre_result.recommended_base_hex:
+        notes.append(f"Solid base: {pre_result.recommended_base_hex}")
     if pre_result.bg_removed_hex:
         notes.append(f"Removed bg {pre_result.bg_removed_hex}")
     if opt_result.malformed_skipped > 0:
@@ -689,10 +713,16 @@ with tab_inspector:
                             if layer_info.path_count == 1
                             else f"{layer_info.path_count} shapes"
                         )
+                        base_pill = (
+                            '<span class="base-badge">Base</span>'
+                            if layer_info.is_base_layer
+                            else ""
+                        )
                         st.html(
                             f'<div class="swatch-row">'
                             f'<span class="color-swatch" style="background:{layer_info.hex_color};"></span>'
                             f'<span class="hex-label">{layer_info.hex_color}</span>'
+                            f"{base_pill}"
                             f'<span class="path-badge">{shape_label}</span>'
                             f"</div>"
                         )
