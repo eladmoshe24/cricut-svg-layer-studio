@@ -214,14 +214,15 @@ def _detect_and_remove_solid_background(
 
 
 def _lab_to_perceptual_features(lab_pixels: np.ndarray) -> np.ndarray:
-    """Transform OpenCV uint8 Lab pixels into a hue-faithful perceptual space.
+    """Transform OpenCV uint8 Lab pixels into a true-hue perceptual space.
 
-    - Applies power-law chroma compression (``r**0.68``) so pale tinted
-      highlights (e.g., light peach skin, pale pink, light aqua) stay closer
-      to their parent hue than to pure achromatic white.
-    - Damps chroma in deep shadows (``L < 52``) so near-black shadows unify
-      into one clean black base instead of splitting into multiple dark clusters.
-    - Balances lightness (``0.72``) so neutral greys stay distinct from white.
+    - Preserves full linear CIELAB chroma for vivid colors (orange, turquoise,
+      pink, red, lime) so saturated hues stay faithful to the original artwork.
+    - Adds a gentle low-chroma lift (``13 * (1 - exp(-r / 10))``) so pale
+      tinted highlights (light peach arms, pale pink, light aqua) stay on their
+      parent hue instead of snapping to pure white.
+    - Damps chroma in deep shadows (``L < 50``) so near-black shadows unify
+      into one clean black base while keeping neutral greys distinct from white.
     """
     l_chan = lab_pixels[:, 0].astype(np.float32)
     a_chan = lab_pixels[:, 1].astype(np.float32) - 128.0
@@ -229,11 +230,12 @@ def _lab_to_perceptual_features(lab_pixels: np.ndarray) -> np.ndarray:
 
     chroma = np.sqrt(a_chan * a_chan + b_chan * b_chan)
     safe_chroma = np.maximum(chroma, 1e-6)
-    dark_damp = np.clip((l_chan - 12.0) / 40.0, 0.0, 1.0)
-    chroma_eff = np.power(chroma, 0.68) * 7.8 * dark_damp
+    dark_damp = np.clip((l_chan - 12.0) / 38.0, 0.0, 1.0)
+    chroma_eff = chroma + (13.0 * (1.0 - np.exp(-chroma / 10.0))) * dark_damp
+    chroma_eff = chroma_eff * (0.25 + 0.75 * dark_damp)
 
     features = np.empty_like(lab_pixels, dtype=np.float32)
-    features[:, 0] = l_chan * 0.72
+    features[:, 0] = l_chan * 0.84
     features[:, 1] = (a_chan / safe_chroma) * chroma_eff
     features[:, 2] = (b_chan / safe_chroma) * chroma_eff
     return features
@@ -246,10 +248,10 @@ def _quantize_opaque_pixels(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run perceptual CIELAB histogram-weighted K-Means on opaque pixels.
 
-    Uses shadow-damped power-law chroma features and ``count**0.42`` weighting
-    over a 24x24x24 Lab histogram so pale highlights never snap to pure white,
-    large shaded areas do not starve vivid accents (pink, turquoise, orange,
-    olive), and final cluster colors stay crisp via per-cluster median BGR.
+    Uses true-hue Lab features with low-chroma highlight protection and
+    ``sqrt(count)`` weighting over a 24x24x24 Lab histogram so vivid accents
+    remain faithful, pale highlights never turn into white blanks, and final
+    cluster colors stay crisp via per-cluster median BGR.
 
     Returns:
         label_map: HxW int32 array where transparent pixels are -1 and opaque
@@ -278,12 +280,12 @@ def _quantize_opaque_pixels(
         label_map[opaque_mask] = nearest
         return label_map, centers_bgr
 
-    # Map opaque pixels into shadow-damped power-law chroma CIELAB space.
+    # Map opaque pixels into true-hue CIELAB space.
     lab_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     lab_op = lab_full[opaque_mask]
     opaque_feat = _lab_to_perceptual_features(lab_op)
 
-    # Build a 24x24x24 Lab histogram and weight bins by count**0.42.
+    # Build a 24x24x24 Lab histogram and weight bins by sqrt(count).
     bins = 24
     b0 = np.clip((lab_op[:, 0].astype(np.int32) * bins) // 256, 0, bins - 1)
     b1 = np.clip((lab_op[:, 1].astype(np.int32) * bins) // 256, 0, bins - 1)
@@ -300,19 +302,19 @@ def _quantize_opaque_pixels(
     keep = counts >= min_bin_px
     if int(np.sum(keep)) >= k_requested:
         train_bins = bin_feats[keep]
-        train_weights = np.power(counts[keep].astype(np.float64), 0.42)
+        train_weights = np.sqrt(counts[keep].astype(np.float64))
     else:
         train_bins = bin_feats
-        train_weights = np.power(counts.astype(np.float64), 0.42)
+        train_weights = np.sqrt(counts.astype(np.float64))
 
     effective_k = min(k_requested, train_bins.shape[0])
     reps = np.maximum(
         1,
-        np.rint(train_weights / max(train_weights.sum(), 1e-9) * 40_000).astype(np.int32),
+        np.rint(train_weights / max(train_weights.sum(), 1e-9) * 45_000).astype(np.int32),
     )
     train_data = np.repeat(train_bins, reps, axis=0).astype(np.float32)
     if train_data.shape[0] < effective_k:
-        train_data = opaque_feat[: max(effective_k, min(opaque_feat.shape[0], 40_000))].astype(
+        train_data = opaque_feat[: max(effective_k, min(opaque_feat.shape[0], 45_000))].astype(
             np.float32
         )
         effective_k = min(k_requested, train_data.shape[0])
@@ -324,7 +326,7 @@ def _quantize_opaque_pixels(
         effective_k,
         None,
         criteria,
-        attempts=10,
+        attempts=12,
         flags=cv2.KMEANS_PP_CENTERS,
     )
 
@@ -390,6 +392,94 @@ def _outline_preserving_mode_filter(
     return result
 
 
+def _absorb_small_islands_seamlessly(
+    label_map: np.ndarray,
+    centers_bgr: np.ndarray,
+    min_dim_px: float = 0.0,
+    camo_max_area_px: int = 80,
+    camo_max_lab_dist: float = 52.0,
+) -> np.ndarray:
+    """Seamlessly absorb tiny enclosed islands into their surrounding color before tracing.
+
+    Solves two visual artifacts:
+    1. **Confetti pinhole prevention**: Any small non-base island whose pixel
+       bounding box is smaller than ``min_dim_px`` (which the SVG Confetti
+       Killer would otherwise delete, leaving a black or white pinhole in the
+       surrounding color layer) is filled cleanly with its dominant neighbor.
+    2. **Camo noise smoothing**: Small jagged gradient-transition islands
+       (``area <= camo_max_area_px``) whose color is perceptually similar
+       (``Lab distance <= camo_max_lab_dist``) to their dominant neighbor are
+       absorbed into smooth solid blocks while preserving high-contrast details
+       like eyes, pupils, noses, and window panes.
+    """
+    if centers_bgr.shape[0] <= 1 or (min_dim_px <= 0.0 and camo_max_area_px <= 0):
+        return label_map
+
+    centers_lab = (
+        cv2.cvtColor(centers_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB)
+        .reshape(-1, 3)
+        .astype(np.float32)
+    )
+    diff = centers_lab[:, None, :] - centers_lab[None, :, :]
+    lab_dist = np.sqrt(np.sum(diff * diff, axis=2))
+
+    lums = (
+        0.114 * centers_bgr[:, 0]
+        + 0.587 * centers_bgr[:, 1]
+        + 0.299 * centers_bgr[:, 2]
+    )
+    darkest_k = int(np.argmin(lums)) if float(np.min(lums)) < 85.0 else -1
+
+    out = label_map.copy()
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    h, w = out.shape
+
+    for k in range(centers_bgr.shape[0]):
+        mask_k = (out == k).astype(np.uint8)
+        num_cc, cc, stats, _ = cv2.connectedComponentsWithStats(mask_k, connectivity=8)
+        for comp_id in range(1, num_cc):
+            area = int(stats[comp_id, cv2.CC_STAT_AREA])
+            cw = int(stats[comp_id, cv2.CC_STAT_WIDTH])
+            ch = int(stats[comp_id, cv2.CC_STAT_HEIGHT])
+
+            is_confetti_pinhole = (
+                k != darkest_k
+                and min_dim_px > 0.0
+                and cw < min_dim_px
+                and ch < min_dim_px
+            )
+            is_camo_candidate = camo_max_area_px > 0 and area <= camo_max_area_px
+
+            if not (is_confetti_pinhole or is_camo_candidate):
+                continue
+
+            x0 = max(0, int(stats[comp_id, cv2.CC_STAT_LEFT]) - 1)
+            y0 = max(0, int(stats[comp_id, cv2.CC_STAT_TOP]) - 1)
+            x1 = min(w, int(stats[comp_id, cv2.CC_STAT_LEFT] + cw) + 1)
+            y1 = min(h, int(stats[comp_id, cv2.CC_STAT_TOP] + ch) + 1)
+
+            sub_cc = (cc[y0:y1, x0:x1] == comp_id).astype(np.uint8)
+            dil = cv2.dilate(sub_cc, kernel)
+            border = (dil > 0) & (sub_cc == 0)
+            sub_labels = out[y0:y1, x0:x1]
+            nbrs = sub_labels[border]
+            nbrs = nbrs[(nbrs >= 0) & (nbrs != k)]
+            if nbrs.size == 0:
+                continue
+
+            uniq_n, cnt_n = np.unique(nbrs, return_counts=True)
+            dom_nbr = int(uniq_n[np.argmax(cnt_n)])
+
+            if (
+                is_confetti_pinhole
+                or area <= 10
+                or (k != darkest_k and float(lab_dist[k, dom_nbr]) <= camo_max_lab_dist)
+            ):
+                sub_labels[sub_cc > 0] = dom_nbr
+
+    return out
+
+
 def _detect_recommended_base_hex(
     label_map: np.ndarray,
     centers_bgr: np.ndarray,
@@ -420,6 +510,8 @@ def preprocess_image(
     enable_upscale: bool = True,
     upscale_threshold_px: int = 1200,
     max_dimension_px: int = 2400,
+    target_width_cm: float = 10.0,
+    min_detail_mm: float = 0.0,
 ) -> PreprocessResult:
     """Run the full preprocessing pipeline on a raster image."""
     bgra = load_image_bgra(source)
@@ -451,21 +543,21 @@ def preprocess_image(
         opaque_mask = alpha >= 128
         was_upscaled = True
 
-    # Calibrated edge-preserving denoising via bilateralFilter.
+    # Scale-aware iterative edge-preserving bilateral flattening.
+    # Multiple moderate-sigma passes keep hard black outlines crisp while
+    # flattening noisy micro-gradients into smooth cartoon fills.
+    res_scale = max(bgr.shape[:2]) / 1000.0
     strength = int(np.clip(smoothing_strength, 0, 10))
     if strength > 0:
-        bgr_for_filter = _pad_transparent_edges(bgr, opaque_mask, radius=6)
-        if strength <= 3:
-            # Gentle denoising that removes JPEG artifacts without blurring outlines.
-            diameter = 5
-            sigma_color = float(12 + strength * 8)
-            sigma_space = float(10 + strength * 6)
-        else:
-            diameter = 5 + ((strength - 2) // 2) * 2
-            sigma_color = float(20 + strength * 10)
-            sigma_space = float(16 + strength * 8)
-        bgr = cv2.bilateralFilter(bgr_for_filter, diameter, sigma_color, sigma_space)
-        if strength >= 8:
+        bgr = _pad_transparent_edges(bgr, opaque_mask, radius=6)
+        diameter = max(5, int(round((5 + min(strength, 4)) * res_scale)) | 1)
+        diameter = min(diameter, 15)
+        sigma_color = (
+            float(18 + strength * 6) if strength <= 4 else float(26 + strength * 7)
+        )
+        sigma_space = float((10 + strength * 4) * res_scale)
+        passes = 3 if strength >= 2 else 1
+        for _ in range(passes):
             bgr = cv2.bilateralFilter(bgr, diameter, sigma_color, sigma_space)
 
     # Optional solid background auto-removal using dominant corner color.
@@ -478,10 +570,33 @@ def preprocess_image(
     # Perceptual CIELAB K-Means exclusively on opaque pixels.
     label_map, centers_bgr = _quantize_opaque_pixels(bgr, opaque_mask, num_colors)
 
-    # Clean isolated 1-2px anti-aliasing speckles without eroding thin outlines.
+    # Clean isolated 1-2px speckles without eroding continuous thin outlines.
     if centers_bgr.shape[0] > 1:
         label_map = _outline_preserving_mode_filter(
             label_map, opaque_mask, num_labels=centers_bgr.shape[0]
+        )
+
+        # Seamlessly absorb tiny camo speckles and sub-min_detail_mm islands
+        # before vectorization so Confetti Killer does not punch pinholes.
+        xs = np.where(np.any(opaque_mask, axis=0))[0]
+        art_w_px = float(xs[-1] - xs[0] + 1) if xs.size > 0 else float(label_map.shape[1])
+        width_mm = max(1.0, float(target_width_cm) * 10.0)
+        min_dim_px = (
+            (float(min_detail_mm) / width_mm) * art_w_px * 0.85
+            if min_detail_mm > 0.0
+            else 0.0
+        )
+        camo_area = (
+            int(round(55.0 * res_scale * res_scale * max(1, strength) / 2.0))
+            if strength > 0
+            else 0
+        )
+        label_map = _absorb_small_islands_seamlessly(
+            label_map,
+            centers_bgr,
+            min_dim_px=min_dim_px,
+            camo_max_area_px=camo_area,
+            camo_max_lab_dist=52.0,
         )
 
     # Reconstruct clean flat-color RGBA output and solid silhouette mask PNG.

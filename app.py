@@ -165,6 +165,8 @@ def _cached_preprocess(
     auto_remove_bg: bool,
     bg_tolerance: int,
     enable_upscale: bool,
+    target_width_cm: float,
+    min_detail_mm: float,
 ) -> PreprocessResult:
     return preprocess_image(
         source=image_bytes,
@@ -173,6 +175,8 @@ def _cached_preprocess(
         auto_remove_bg=auto_remove_bg,
         bg_tolerance=bg_tolerance,
         enable_upscale=enable_upscale,
+        target_width_cm=target_width_cm,
+        min_detail_mm=min_detail_mm,
     )
 
 
@@ -316,12 +320,12 @@ with st.sidebar:
     num_colors = st.slider(
         "Number of Vinyl Colors",
         min_value=2,
-        max_value=16,
+        max_value=24,
         value=8,
         step=1,
         help=(
-            "Use 4–6 for simple logos, or 10–14 for detailed multi-color cartoon "
-            "illustrations. Uses perceptual CIELAB clustering to keep bright hues distinct."
+            "Use 4–6 for simple logos, or 14–20 for detailed multi-color cartoon "
+            "illustrations. Uses true-hue CIELAB clustering to keep bright hues faithful."
         ),
     )
 
@@ -510,6 +514,8 @@ try:
             auto_remove_bg=auto_remove_bg,
             bg_tolerance=bg_tolerance,
             enable_upscale=enable_upscale,
+            target_width_cm=float(target_width_cm),
+            min_detail_mm=float(min_detail_mm),
         )
 
         if not pre_result.hex_colors:

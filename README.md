@@ -9,7 +9,7 @@ A local Python web application built with **Streamlit** that converts raster ima
   - Optional 2× bicubic upscaling for images under 1200 px on the longest side.
   - Calibrated edge-preserving `cv2.bilateralFilter` denoising that flattens JPEG artifacts while keeping thin outlines and facial details crisp.
   - Optional **Auto-remove solid background** based on dominant corner color (with border-connected flood fill for dark backgrounds so interior black outlines are never erased).
-  - **CIELAB sqrt-histogram-weighted K-Means** (`2–16` flat colors) run exclusively on opaque pixels with median cluster colors so vivid accents stay distinct, followed by an outline-preserving isolated-speckle filter.
+  - **True-Hue CIELAB K-Means** (`2–24` flat colors) run exclusively on opaque pixels with low-chroma highlight protection and median cluster colors so vivid hues stay faithful, followed by outline-preserving speckle cleanup and seamless small-island absorption (eliminating pixelated camo noise and Confetti Killer pinholes before tracing).
 - **Zero-Conflict Cricut Tracing (`core/vectorize.py`)**
   - **Stacked (Vinyl Layering)**: automatically generates a single solid dark base silhouette underneath seamless non-overlapping color layers so thin outlines, eyes, and lettering shine through cleanly with zero tedious weeding and zero Z-order conflicts when merged.
   - **Cutout (No Overlap)**: slices all colors like a puzzle with zero vinyl overlap (ideal for glitter HTV or infusible ink).
@@ -24,10 +24,10 @@ A local Python web application built with **Streamlit** that converts raster ima
 
 ## Recommended Settings for Detailed Cartoons / Illustrations
 
-- **Number of Vinyl Colors**: `10–14` (use `4–6` for simple logos)
+- **Number of Vinyl Colors**: `16–20` for rich multi-character art (use `4–6` for simple logos)
 - **Layering Mode**: `Stacked (Vinyl Layering)`
 - **Confetti Filter**: `0.5–0.8 mm` (keeps eyes, pupils, and fine details intact while removing dust specks)
-- **Smoothing Strength**: `1–3` (preserves sharp lines and corners)
+- **Smoothing Strength**: `2–3` (flattens noisy gradients smoothly while preserving sharp lines and corners)
 
 ## Project Structure
 
