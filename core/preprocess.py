@@ -776,3 +776,217 @@ def preprocess_for_direct_trace(
         was_downscaled=was_downscaled,
         bg_removed_hex=bg_removed_hex,
     )
+
+
+def weld_image_to_discovered_regions(
+    clean_pre: PreprocessResult,
+    region_bgr_areas: list[Tuple[Tuple[int, int, int], float]],
+    num_colors: int = 24,
+    target_width_cm: float = 10.0,
+    min_detail_mm: float = 0.6,
+) -> PreprocessResult:
+    """Select a vivid K-color palette from locally traced regions and pixel-weld the image.
+
+    Uses weighted Farthest-Point seeding + Lloyd refinement in true-hue CIELAB
+    space so small distinct accents (yellow sparks, red stripes, turquoise
+    pickaxes, pink cheeks) receive dedicated colors instead of being starved by
+    large backgrounds. Assigning every opaque pixel to its closest palette color
+    before final tracing welds touching same-color shapes into single contiguous
+    regions—eliminating internal blade cut lines across faces, shirts, and TNT
+    in Cricut Design Space.
+    """
+    bgra = load_image_bgra(clean_pre.png_bytes)
+    bgr = bgra[:, :, :3]
+    opaque_mask = bgra[:, :, 3] >= 128
+
+    if not np.any(opaque_mask) or not region_bgr_areas:
+        return clean_pre
+
+    base_hex = clean_pre.recommended_base_hex
+    filtered_bgrs: list[list[int]] = []
+    filtered_areas: list[float] = []
+
+    for (b_val, g_val, r_val), area in region_bgr_areas:
+        lum = 0.114 * b_val + 0.587 * g_val + 0.299 * r_val
+        if base_hex and lum < 38.0:
+            continue
+        filtered_bgrs.append([b_val, g_val, r_val])
+        filtered_areas.append(max(0.05, float(area)))
+
+    if not filtered_bgrs:
+        for (b_val, g_val, r_val), area in region_bgr_areas:
+            filtered_bgrs.append([b_val, g_val, r_val])
+            filtered_areas.append(max(0.05, float(area)))
+
+    k_requested = max(1, int(num_colors))
+    k_rem = max(1, k_requested - (1 if base_hex else 0))
+
+    reg_bgr_arr = np.array(filtered_bgrs, dtype=np.uint8)
+    reg_lab = (
+        cv2.cvtColor(reg_bgr_arr.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB)
+        .reshape(-1, 3)
+    )
+    reg_feat = _lab_to_perceptual_features(reg_lab)
+    reg_areas = np.array(filtered_areas, dtype=np.float64)
+
+    palette_bgr: list[list[int]] = []
+    if base_hex:
+        h_clean = base_hex.lstrip("#")
+        br, bg, bb = (
+            int(h_clean[0:2], 16),
+            int(h_clean[2:4], 16),
+            int(h_clean[4:6], 16),
+        )
+        palette_bgr.append([bb, bg, br])
+
+    if len(reg_feat) > k_rem:
+        a_c = reg_lab[:, 1].astype(np.float32) - 128.0
+        b_c = reg_lab[:, 2].astype(np.float32) - 128.0
+        reg_chroma = np.sqrt(a_c * a_c + b_c * b_c)
+        seed_w = np.power(reg_areas, 0.30) * (
+            1.0 + np.clip(reg_chroma / 35.0, 0.0, 2.0)
+        )
+
+        # Prefer meaningful-area regions as farthest-point seeds so dust cannot steal slots.
+        cand_mask = reg_areas >= 0.35
+        if int(np.sum(cand_mask)) < k_rem:
+            cand_mask = np.ones(len(reg_areas), dtype=bool)
+        cand_idx = np.where(cand_mask)[0]
+        cand_feat = reg_feat[cand_idx]
+        cand_w = seed_w[cand_idx]
+
+        chosen = [int(np.argmax(cand_w))]
+        min_d2 = np.sum((cand_feat - cand_feat[chosen[0]]) ** 2, axis=1)
+        for _ in range(1, min(k_rem, len(cand_idx))):
+            scores = np.sqrt(np.maximum(min_d2, 0.0)) * np.power(cand_w, 0.22)
+            scores[chosen] = -1.0
+            nxt = int(np.argmax(scores))
+            chosen.append(nxt)
+            d2_new = np.sum((cand_feat - cand_feat[nxt]) ** 2, axis=1)
+            min_d2 = np.minimum(min_d2, d2_new)
+
+        centers = cand_feat[chosen].copy().astype(np.float32)
+        w_lloyd = np.power(reg_areas, 0.35)
+        for _ in range(8):
+            dmat = (
+                np.sum(reg_feat * reg_feat, axis=1, keepdims=True)
+                - 2.0 * (reg_feat @ centers.T)
+                + np.sum(centers * centers, axis=1)[None, :]
+            )
+            assign = np.argmin(dmat, axis=1)
+            for cid in range(len(centers)):
+                m = assign == cid
+                if np.any(m):
+                    wc = w_lloyd[m]
+                    centers[cid] = np.sum(
+                        reg_feat[m] * wc[:, None], axis=0
+                    ) / max(float(wc.sum()), 1e-9)
+
+        dmat = (
+            np.sum(reg_feat * reg_feat, axis=1, keepdims=True)
+            - 2.0 * (reg_feat @ centers.T)
+            + np.sum(centers * centers, axis=1)[None, :]
+        )
+        assign = np.argmin(dmat, axis=1)
+        for cid in range(len(centers)):
+            m = assign == cid
+            if np.any(m):
+                wc = reg_areas[m]
+                rep = np.sum(
+                    reg_bgr_arr[m].astype(np.float64) * wc[:, None], axis=0
+                ) / max(float(wc.sum()), 1e-9)
+                palette_bgr.append(np.clip(np.rint(rep), 0, 255).astype(int).tolist())
+    else:
+        palette_bgr.extend(reg_bgr_arr.tolist())
+
+    centers_bgr = np.array(palette_bgr, dtype=np.uint8)
+    _, uniq_idx = np.unique(centers_bgr, axis=0, return_index=True)
+    centers_bgr = centers_bgr[np.sort(uniq_idx)]
+
+    # Assign every opaque pixel to its closest discovered palette color in perceptual Lab.
+    centers_lab = (
+        cv2.cvtColor(centers_bgr.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB)
+        .reshape(-1, 3)
+    )
+    centers_feat_final = _lab_to_perceptual_features(centers_lab)
+
+    lab_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    op_feat = _lab_to_perceptual_features(lab_full[opaque_mask])
+    n_op = op_feat.shape[0]
+    labels_op = np.empty(n_op, dtype=np.int32)
+    chunk_size = 200_000
+    for start in range(0, n_op, chunk_size):
+        end = min(start + chunk_size, n_op)
+        chunk = op_feat[start:end]
+        dm = (
+            np.sum(chunk * chunk, axis=1, keepdims=True)
+            - 2.0 * (chunk @ centers_feat_final.T)
+            + np.sum(centers_feat_final * centers_feat_final, axis=1)[None, :]
+        )
+        labels_op[start:end] = np.argmin(dm, axis=1).astype(np.int32)
+
+    label_map = np.full(opaque_mask.shape, -1, dtype=np.int32)
+    label_map[opaque_mask] = labels_op
+
+    # Clean isolated 1-2px edge noise + sub-min_detail_mm pinholes + tiny micro-specks
+    # without blurring stripes or facial details.
+    if centers_bgr.shape[0] > 1:
+        label_map = _outline_preserving_mode_filter(
+            label_map, opaque_mask, num_labels=centers_bgr.shape[0]
+        )
+        xs = np.where(np.any(opaque_mask, axis=0))[0]
+        art_w_px = float(xs[-1] - xs[0] + 1) if xs.size > 0 else float(label_map.shape[1])
+        width_mm = max(1.0, float(target_width_cm) * 10.0)
+        min_dim_px = (
+            (float(min_detail_mm) / width_mm) * art_w_px * 0.85
+            if min_detail_mm > 0.0
+            else 0.0
+        )
+        label_map = _absorb_small_islands_seamlessly(
+            label_map,
+            centers_bgr,
+            min_dim_px=min_dim_px,
+            camo_max_area_px=18,
+            camo_max_lab_dist=28.0,
+        )
+
+    # Refresh each surviving cluster's crisp median BGR color.
+    final_opaque = label_map >= 0
+    for idx in range(centers_bgr.shape[0]):
+        pts = bgr[label_map == idx]
+        if pts.shape[0] > 0:
+            centers_bgr[idx] = np.median(pts, axis=0).astype(np.uint8)
+
+    proc_h, proc_w = label_map.shape
+    out_bgra = np.zeros((proc_h, proc_w, 4), dtype=np.uint8)
+    hex_colors: list[str] = []
+    if np.any(final_opaque):
+        out_bgra[final_opaque, :3] = centers_bgr[label_map[final_opaque]]
+        out_bgra[final_opaque, 3] = 255
+        unique_labels, counts = np.unique(label_map[final_opaque], return_counts=True)
+        order = np.argsort(-counts)
+        seen_hex: set[str] = set()
+        for idx in order:
+            hx = _bgr_to_hex(centers_bgr[unique_labels[idx]])
+            if hx not in seen_hex:
+                seen_hex.add(hx)
+                hex_colors.append(hx)
+
+    recommended_base_hex = _detect_recommended_base_hex(label_map, centers_bgr)
+    ok_color, encoded_color = cv2.imencode(".png", out_bgra)
+    if not ok_color:
+        raise RuntimeError("Failed to encode welded RGBA PNG.")
+
+    rgba_image = cv2.cvtColor(out_bgra, cv2.COLOR_BGRA2RGBA)
+    return PreprocessResult(
+        rgba_image=rgba_image,
+        png_bytes=encoded_color.tobytes(),
+        silhouette_png_bytes=clean_pre.silhouette_png_bytes,
+        hex_colors=hex_colors,
+        recommended_base_hex=recommended_base_hex,
+        original_size=clean_pre.original_size,
+        processed_size=(proc_w, proc_h),
+        was_upscaled=clean_pre.was_upscaled,
+        was_downscaled=clean_pre.was_downscaled,
+        bg_removed_hex=clean_pre.bg_removed_hex,
+    )

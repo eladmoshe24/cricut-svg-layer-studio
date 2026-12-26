@@ -19,14 +19,16 @@ from core.cricut_optimizer import (
     OptimizedSVGResult,
     ParsedSVGData,
     build_cricut_svg,
-    cluster_parsed_layers,
     extract_and_filter_paths,
+    extract_region_color_areas,
+    render_cutlines_preview_svg,
 )
 from core.preprocess import (
     PreprocessResult,
     load_image_bgra,
     preprocess_for_direct_trace,
     preprocess_image,
+    weld_image_to_discovered_regions,
 )
 from core.vectorize import VectorizeSettings, vectorize_for_cricut
 
@@ -182,19 +184,67 @@ def _cached_preprocess_flat(
 
 
 @st.cache_data(show_spinner=False)
-def _cached_preprocess_direct(
+def _cached_probe_hifi_regions(
     image_bytes: bytes,
     smoothing_strength: int,
     auto_remove_bg: bool,
     bg_tolerance: int,
     enable_upscale: bool,
-) -> PreprocessResult:
-    return preprocess_for_direct_trace(
+    layer_difference: int,
+    target_width_cm: float,
+    min_detail_mm: float,
+) -> Tuple[PreprocessResult, Tuple[Tuple[Tuple[int, int, int], float], ...]]:
+    """Discover local color regions via a fast vtracer probe for High-Fidelity welding."""
+    clean_pre = preprocess_for_direct_trace(
         source=image_bytes,
         smoothing_strength=smoothing_strength,
         auto_remove_bg=auto_remove_bg,
         bg_tolerance=bg_tolerance,
         enable_upscale=enable_upscale,
+    )
+    if not clean_pre.hex_colors:
+        return clean_pre, ()
+
+    probe_settings = VectorizeSettings(
+        hierarchical="cutout",
+        filter_speckle=4,
+        corner_threshold=45,
+        path_precision=2,
+        length_threshold=2.5,
+        splice_threshold=35,
+        color_precision=6,
+        layer_difference=layer_difference,
+    )
+    probe_svg, _ = vectorize_for_cricut(
+        png_bytes=clean_pre.png_bytes,
+        silhouette_png_bytes=None,
+        use_solid_base=False,
+        settings=probe_settings,
+    )
+    parsed_probe = extract_and_filter_paths(
+        raw_svg=probe_svg,
+        target_width_cm=target_width_cm,
+        min_detail_mm=min_detail_mm,
+        fit_viewbox_to_artwork=True,
+    )
+    regions = tuple(extract_region_color_areas(parsed_probe))
+    return clean_pre, regions
+
+
+@st.cache_data(show_spinner=False)
+def _cached_weld_hifi(
+    clean_pre: PreprocessResult,
+    region_bgr_areas: Tuple[Tuple[Tuple[int, int, int], float], ...],
+    num_colors: int,
+    target_width_cm: float,
+    min_detail_mm: float,
+) -> PreprocessResult:
+    return weld_image_to_discovered_regions(
+        clean_pre=clean_pre,
+        region_bgr_areas=list(region_bgr_areas),
+        num_colors=num_colors,
+        target_width_cm=target_width_cm,
+        min_detail_mm=min_detail_mm,
     )
 
 
@@ -208,8 +258,6 @@ def _cached_vectorize(
     path_precision: int,
     length_threshold: float,
     splice_threshold: int,
-    color_precision: int,
-    layer_difference: int,
 ) -> Tuple[str, Optional[str]]:
     settings = VectorizeSettings(
         hierarchical="stacked" if use_solid_base else "cutout",
@@ -218,8 +266,8 @@ def _cached_vectorize(
         path_precision=path_precision,
         length_threshold=length_threshold,
         splice_threshold=splice_threshold,
-        color_precision=color_precision,
-        layer_difference=layer_difference,
+        color_precision=8,
+        layer_difference=1,
     )
     return vectorize_for_cricut(
         png_bytes=png_bytes,
@@ -247,11 +295,6 @@ def _cached_extract_and_filter(
         base_hex_color=base_hex_color,
         fit_viewbox_to_artwork=True,
     )
-
-
-@st.cache_data(show_spinner=False)
-def _cached_cluster_layers(parsed: ParsedSVGData, max_colors: int) -> ParsedSVGData:
-    return cluster_parsed_layers(parsed, max_colors=max_colors)
 
 
 @st.cache_data(show_spinner=False)
@@ -347,15 +390,16 @@ with st.sidebar:
     tracing_engine_label = st.radio(
         "Tracing Engine",
         options=[
-            "High-Fidelity Trace (Best Detail)",
+            "High-Fidelity Welded (Best Detail)",
             "Flat Vinyl Quantize (Simple Blocks)",
         ],
         index=0,
         help=(
-            "High-Fidelity traces local edges first (preserving subtle stripes, pixel "
-            "tiles, and fine shading) then groups layers to your color count instantaneously. "
-            "Flat Vinyl Quantize flattens pixels into solid K-Means blocks first (best for "
-            "noisy photos or ultra-simple 2–8 color decals)."
+            "High-Fidelity Welded discovers subtle local accents (sparks, stripes, "
+            "pixel tiles) first, then pixel-welds touching same-color areas into clean "
+            "single contours so Cricut never slices across faces or TNT. "
+            "Flat Vinyl Quantize uses direct K-Means flattening (best for noisy photos "
+            "or simple 2–8 color logos)."
         ),
     )
     is_hifi_mode = tracing_engine_label.startswith("High-Fidelity")
@@ -364,11 +408,11 @@ with st.sidebar:
         "Number of Vinyl Colors",
         min_value=2,
         max_value=32,
-        value=12,
+        value=16,
         step=1,
         help=(
-            "Use 4–8 for simple decals, or 16–28 for detailed multi-color cartoon "
-            "illustrations. In High-Fidelity mode, adjusting this slider updates instantly."
+            "Use 4–8 for simple decals, or 16–30 for detailed multi-color cartoon "
+            "illustrations with sparks, stripes, and pixel tiles."
         ),
     )
 
@@ -405,7 +449,7 @@ with st.sidebar:
         step=0.1,
         help=(
             "Removes tiny un-weedable 'confetti' shapes whose width AND height are "
-            "both smaller than this threshold. Keep around 0.4–0.8 mm to preserve eyes & stripes."
+            "both smaller than this threshold. Keep around 0.4–0.8 mm to preserve eyes & details."
         ),
     )
 
@@ -427,7 +471,7 @@ with st.sidebar:
         max_value=10,
         value=0,
         step=1,
-        help="Keep 0 for sharp cartoons, pixel tiles & fine stripes (like TNT); raise (2–6) for noisy JPG photos.",
+        help="Keep 0 for sharp cartoons, pixel tiles & fine stripes; raise (2–6) for noisy JPG photos.",
     )
 
     auto_remove_bg = st.toggle(
@@ -495,12 +539,12 @@ with st.sidebar:
         )
         if is_hifi_mode:
             layer_difference = st.slider(
-                "Local Color Sensitivity (layer_difference)",
+                "Local Accent Sensitivity (layer_difference)",
                 min_value=4,
-                max_value=48,
-                value=16,
+                max_value=32,
+                value=8,
                 step=2,
-                help="Lower values trace even subtler stripes and shading variations.",
+                help="Lower values discover subtler local accents and stripes before welding.",
             )
         else:
             layer_difference = 1
@@ -512,7 +556,7 @@ with st.sidebar:
 st.markdown('<h1 class="studio-header">✂️ Cricut SVG Layer Studio</h1>', unsafe_allow_html=True)
 st.markdown(
     '<p class="studio-subtitle">'
-    "Convert raster artwork into crisp, physically-scaled, weeding-friendly multi-layer SVGs "
+    "Convert raster artwork into crisp, welded, physically-scaled multi-layer SVGs "
     "ready for Cricut Design Space."
     "</p>",
     unsafe_allow_html=True,
@@ -535,22 +579,22 @@ if image_bytes is None:
     )
     c1, c2, c3 = st.columns(3)
     with c1:
-        st.markdown("#### 1. High-Fidelity or Flat Cleanup")
+        st.markdown("#### 1. Accent-Aware Welded Palette")
         st.caption(
-            "Preserves transparency, upscales small artwork 2×, and supports either "
-            "local-edge High-Fidelity Tracing (preserving fine stripes & tiles) or Flat K-Means blocks."
+            "Discovers vivid local accents (sparks, stripes, pixel tiles) and welds "
+            "touching same-color areas into clean contiguous shapes—no internal slice lines."
         )
     with c2:
-        st.markdown("#### 2. Zero-Conflict Cricut Tracing")
+        st.markdown("#### 2. Zero-Conflict Cricut Layering")
         st.caption(
-            "Builds a solid dark base silhouette under seamless non-overlapping color layers "
-            "(Stacked) or pure puzzle-fit layers (Cutout) — no buried details."
+            "Places a solid dark base silhouette under seamless non-overlapping color layers "
+            "(Stacked) or pure puzzle-fit layers (Cutout) with a built-in Cricut Cut-Lines preview."
         )
     with c3:
-        st.markdown("#### 3. Hue-Balanced Layers & Exact Scale")
+        st.markdown("#### 3. Exact Scale & Confetti Killer")
         st.caption(
-            "Groups colors in hue-balanced CIELAB space so bright accents stay vivid, fits exact "
-            "physical cm width, removes un-weedable confetti, and merges compound cut paths."
+            "Fits the SVG tightly to your exact physical cm width, absorbs tiny un-weedable "
+            "specks cleanly, and merges each color into one ready-to-cut compound layer."
         )
     st.stop()
 
@@ -558,19 +602,34 @@ if image_bytes is None:
 # Run Cached Pipeline
 # ---------------------------------------------------------------------------
 try:
-    with st.spinner("Processing image and tracing Cricut layers..."):
+    with st.spinner("Processing image, welding color regions, and tracing Cricut layers..."):
         orig_png_bytes, orig_dims = _cached_decode_original_png(image_bytes)
 
         if is_hifi_mode:
-            pre_result = _cached_preprocess_direct(
+            clean_pre, discovered_regions = _cached_probe_hifi_regions(
                 image_bytes=image_bytes,
                 smoothing_strength=smoothing_strength,
                 auto_remove_bg=auto_remove_bg,
                 bg_tolerance=bg_tolerance,
                 enable_upscale=enable_upscale,
+                layer_difference=int(layer_difference),
+                target_width_cm=float(target_width_cm),
+                min_detail_mm=float(min_detail_mm),
             )
-            vt_color_precision = 6
-            vt_layer_diff = int(layer_difference)
+            if not clean_pre.hex_colors or not discovered_regions:
+                st.warning(
+                    "No opaque pixels remain after preprocessing. Try disabling "
+                    "**Auto-remove solid background** or lowering its tolerance."
+                )
+                st.stop()
+
+            pre_result = _cached_weld_hifi(
+                clean_pre=clean_pre,
+                region_bgr_areas=discovered_regions,
+                num_colors=num_colors,
+                target_width_cm=float(target_width_cm),
+                min_detail_mm=float(min_detail_mm),
+            )
         else:
             pre_result = _cached_preprocess_flat(
                 image_bytes=image_bytes,
@@ -582,8 +641,6 @@ try:
                 target_width_cm=float(target_width_cm),
                 min_detail_mm=float(min_detail_mm),
             )
-            vt_color_precision = 8
-            vt_layer_diff = 1
 
         if not pre_result.hex_colors:
             st.warning(
@@ -603,8 +660,6 @@ try:
             path_precision=path_precision,
             length_threshold=length_threshold,
             splice_threshold=splice_threshold,
-            color_precision=vt_color_precision,
-            layer_difference=vt_layer_diff,
         )
 
         parsed_svg = _cached_extract_and_filter(
@@ -613,11 +668,8 @@ try:
             base_hex_color=pre_result.recommended_base_hex if use_solid_base else None,
             target_width_cm=float(target_width_cm),
             min_detail_mm=float(min_detail_mm),
-            palette_hex_colors=None if is_hifi_mode else tuple(pre_result.hex_colors),
+            palette_hex_colors=tuple(pre_result.hex_colors),
         )
-
-        if is_hifi_mode:
-            parsed_svg = _cached_cluster_layers(parsed_svg, max_colors=num_colors)
 except Exception as exc:
     st.error(f"Could not process this image: {exc}")
     st.stop()
@@ -630,7 +682,7 @@ pipeline_sig = hashlib.sha1(
         hashlib.sha1(image_bytes).hexdigest()
         + f"|{is_hifi_mode}|{num_colors}|{smoothing_strength}|{auto_remove_bg}|{bg_tolerance}|"
         + f"{enable_upscale}|{use_solid_base}|{filter_speckle}|{corner_threshold}|"
-        + f"{path_precision}|{length_threshold}|{splice_threshold}|{vt_layer_diff}|"
+        + f"{path_precision}|{length_threshold}|{splice_threshold}|{layer_difference}|"
         + f"{target_width_cm:.2f}|{min_detail_mm:.2f}"
     ).encode("utf-8")
 ).hexdigest()[:12]
@@ -707,7 +759,7 @@ with info_col:
     notes: list[str] = [
         f"Input: {orig_dims[0]}×{orig_dims[1]}px",
         f"Traced at: {pre_result.processed_size[0]}×{pre_result.processed_size[1]}px",
-        "High-Fidelity Trace" if is_hifi_mode else "Flat Vinyl Quantize",
+        "High-Fidelity Welded" if is_hifi_mode else "Flat Vinyl Quantize",
     ]
     if pre_result.was_upscaled:
         notes.append("2× bicubic upscaled")
@@ -741,11 +793,8 @@ with tab_overview:
         st.caption(f"{orig_dims[0]} × {orig_dims[1]} px")
 
     with col_pre:
-        middle_title = (
-            "Cleaned Trace Input" if is_hifi_mode else "Preprocessed Flat Colors"
-        )
-        st.markdown(f"#### {middle_title}")
-        st.html(_png_preview_html(pre_result.png_bytes, middle_title))
+        st.markdown("#### Preprocessed Flat Colors")
+        st.html(_png_preview_html(pre_result.png_bytes, "Preprocessed flat-color image"))
         palette_display = [lyr.hex_color for lyr in parsed_svg.layers]
         swatches_html = " ".join(
             f'<span title="{hx}" style="display:inline-block;width:16px;height:16px;'
@@ -759,9 +808,23 @@ with tab_overview:
         )
 
     with col_svg:
-        st.markdown("#### Final SVG Preview")
+        svg_hdr_l, svg_hdr_r = st.columns([1.4, 1.2], vertical_alignment="center")
+        with svg_hdr_l:
+            st.markdown("#### Final SVG Preview")
+        with svg_hdr_r:
+            show_cutlines = st.toggle(
+                "Cricut cut lines",
+                value=False,
+                help="Overlays dark cut outlines exactly like Cricut Design Space Canvas.",
+            )
+
         if opt_result.active_layer_count > 0:
-            st.html(_svg_preview_html(opt_result.svg_inline, frame_class="preview-frame"))
+            preview_svg = (
+                render_cutlines_preview_svg(opt_result.svg_inline)
+                if show_cutlines
+                else opt_result.svg_inline
+            )
+            st.html(_svg_preview_html(preview_svg, frame_class="preview-frame"))
             st.caption(
                 f"{opt_result.active_layer_count} active layers • "
                 f"{opt_result.exported_path_count} SVG paths • "

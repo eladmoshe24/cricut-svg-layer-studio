@@ -864,3 +864,32 @@ def optimize_svg_for_cricut(
         excluded_colors=excluded_colors,
         merge_paths=merge_paths,
     )
+
+
+def extract_region_color_areas(
+    parsed: ParsedSVGData,
+) -> list[Tuple[Tuple[int, int, int], float]]:
+    """Return ``((b, g, r), total_area_mm2)`` pairs for every layer in ``parsed``."""
+    results: list[Tuple[Tuple[int, int, int], float]] = []
+    for lyr in parsed.layers:
+        r, g, b = _hex_to_rgb(lyr.hex_color)
+        area = sum(max(0.05, p.width_mm * p.height_mm) for p in lyr.paths)
+        results.append(((b, g, r), area))
+    return results
+
+
+def render_cutlines_preview_svg(svg_inline: str) -> str:
+    """Add Cricut Design Space-style thin dark cut outlines to an inline preview SVG."""
+    parser = etree.XMLParser(recover=True, huge_tree=True)
+    root = etree.fromstring(svg_inline.encode("utf-8"), parser=parser)
+    if root is None:
+        return svg_inline
+
+    vb = _parse_viewbox(root)
+    stroke_w = max(0.8, (vb[2] / 620.0)) if vb else 1.2
+    for path_el in root.findall(f".//{{{SVG_NS}}}path"):
+        path_el.set("stroke", "#111827")
+        path_el.set("stroke-width", f"{stroke_w:.2f}")
+        path_el.set("stroke-linejoin", "round")
+
+    return etree.tostring(root, encoding="unicode")
